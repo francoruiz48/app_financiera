@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#f4f5f0"><meta name="description" content="Tus finanzas personales, claras y en un solo lugar.">
+  <link rel="manifest" href="/manifest.json"><link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="stylesheet" href="/styles.css">
+  <title>Finance Tracker</title>
+</head>
+<body>
+  <section id="auth-gate" aria-live="polite"></section>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="#inicio"><span class="brand-mark">F</span><span>Finance Tracker<small>tu espacio personal</small></span></a>
+      <div class="side-label">TU ESPACIO</div>
+      <nav id="side-nav" class="nav-list"></nav>
+      <div class="sidebar-bottom profile-area"><button class="profile-trigger" data-profile-toggle><span class="avatar profile-initial">F</span><span class="profile-copy"><b class="profile-name">Franco Ruiz</b><small>Finance Tracker</small></span><span class="profile-chevron">⌃</span></button><div class="profile-menu" hidden><button data-profile-action="qr"><span>▦</span>Iniciar en otro dispositivo</button><button data-profile-action="settings"><span>⚙</span>Configuración</button><button data-profile-action="logout"><span>↪</span>Cerrar sesión</button></div></div>
+    </aside>
+    <main class="main-area">
+      <header class="topbar"><button id="menu-toggle" class="mobile-menu-button" aria-label="Abrir menú" aria-expanded="false">☰</button><div class="mobile-brand"><span class="brand-mark">F</span><b>Finance Tracker</b></div><div class="top-spacer"></div></header>
+      <section id="page" class="page-content" aria-live="polite"></section>
+    </main>
+  </div>
+  <nav id="mobile-nav" class="mobile-nav"></nav>
+  <div id="drawer-backdrop" class="drawer-backdrop"></div><aside id="mobile-drawer" class="mobile-drawer" aria-label="Menú principal"><div class="drawer-heading"><span class="brand-mark">F</span><span><b>Finance Tracker</b><small>Tu espacio personal</small></span><button id="drawer-close" aria-label="Cerrar menú">×</button></div><div class="side-label">TODAS LAS SECCIONES</div><nav id="drawer-nav" class="nav-list"></nav><div class="drawer-profile profile-area"><button class="profile-trigger" data-profile-toggle><span class="avatar profile-initial">F</span><span class="profile-copy"><b class="profile-name">Franco Ruiz</b><small>Finance Tracker</small></span><span class="profile-chevron">⌃</span></button><div class="profile-menu" hidden><button data-profile-action="qr"><span>▦</span>Iniciar en otro dispositivo</button><button data-profile-action="settings"><span>⚙</span>Configuración</button><button data-profile-action="logout"><span>↪</span>Cerrar sesión</button></div></div></aside>
+  <button id="quick-add" class="quick-add" aria-label="Elegir tipo de registro">＋</button>
+  <dialog id="quick-action-dialog" class="dialog quick-actions-dialog"><div class="quick-actions-head"><span class="eyebrow">NUEVO REGISTRO</span><h2>¿Qué querés cargar?</h2></div><div class="quick-actions-list"><button data-quick-action="movement"><span>＋</span><b>Movimiento</b></button><button data-quick-action="currency-exchange"><span>⇄</span><b>Cambio de moneda</b></button><button data-quick-action="transfer"><span>↔</span><b>Transferencia</b></button></div><div class="dialog-actions"><button id="quick-action-cancel" class="btn btn-quiet" type="button">Cancelar</button></div></dialog>
+  <dialog id="dialog" class="dialog"><form id="form" method="dialog"><div id="dialog-content"></div><div class="dialog-actions"><button id="cancel-dialog" class="btn btn-quiet" type="button">Cancelar</button><button id="save-duplicate" class="btn btn-quiet" type="submit" name="save_action" value="duplicate" hidden>Guardar y duplicar</button><button id="save" class="btn btn-primary" type="submit" name="save_action" value="save">Guardar</button></div></form></dialog>
+  <input id="import-file" type="file" accept=".xlsx,.csv" hidden>
+  <dialog id="import-dialog" class="dialog import-dialog"><div id="import-content"></div><div class="dialog-actions"><button id="import-cancel" class="btn btn-quiet">Cancelar</button><button id="import-back" class="btn btn-quiet" hidden>Volver a columnas</button><button id="import-rejected" class="btn btn-quiet" hidden>Descargar filas rechazadas</button><button id="import-next" class="btn btn-primary">Ver vista previa</button><button id="import-commit" class="btn btn-primary" hidden>Importar movimientos</button></div></dialog>
+  <div id="toast" class="toast" role="status"></div>
+  <script src="/app.js" defer></script>
+</body>
+</html>

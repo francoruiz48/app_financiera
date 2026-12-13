@@ -1,0 +1,10 @@
+{
+  "name": "Finance Tracker",
+  "short_name": "Finance Tracker",
+  "description": "Tus cuentas, gastos, inversiones y metas en un solo lugar.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f4f5f0",
+  "theme_color": "#f4f5f0",
+  "icons": [{"src":"/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any maskable"}]
+}

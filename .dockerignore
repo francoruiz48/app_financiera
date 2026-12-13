@@ -1,0 +1,10 @@
+.git
+.gradle
+build
+app
+data
+__pycache__
+*.pyc
+.env
+.env.*
+!.env.example
