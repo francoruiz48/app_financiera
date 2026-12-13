@@ -55,3 +55,5 @@ Para verificar el correo al registrar un usuario y habilitar la recuperación de
 4. Ejecutá `docker compose up -d` para aplicar la configuración.
 
 Desde el menú del perfil podés generar un QR de acceso de un solo uso, válido durante dos minutos. Si abriste la app como `localhost`, ingresá en el diálogo la IP local de la computadora para que el teléfono alcance el servicio.
+
+El registro queda desactivado si ya existe una cuenta. Para habilitar temporalmente el alta de nuevos usuarios, configurá ALLOW_REGISTRATION=true en .env y reiniciá Docker. Definí BASE_URL con la dirección canónica de la app; al exponerla fuera de tu red local, usá un proxy HTTPS (por ejemplo Caddy) y configurá esa URL con https://. El servicio sigue escuchando en el puerto 8080 para permitir acceso desde el teléfono dentro de tu red privada.

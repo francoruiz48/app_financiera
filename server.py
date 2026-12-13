@@ -3,6 +3,7 @@ import csv
 import difflib
 import io
 import hashlib
+import gzip
 import hmac
 import json
 import math
@@ -14,6 +15,7 @@ import smtplib
 import threading
 import unicodedata
 import zipfile
+from collections import defaultdict
 from datetime import date
 from datetime import datetime, timedelta
 from email.message import EmailMessage
@@ -29,6 +31,17 @@ DB_PATH = os.environ.get("DB_PATH", "/data/finanzas.db")
 REQUEST_CONTEXT=threading.local()
 WEB = Path(__file__).parent / "web"
 TYPES = {"Ingreso", "Egreso", "Reintegro", "Transferencia +", "Transferencia -", "Cambio de moneda +", "Cambio de moneda -", "Ajuste +", "Ajuste -", "Rendimiento", "Invertir", "Retirar inversión"}
+AUTH_ATTEMPTS=defaultdict(list)
+AUTH_ATTEMPTS_LOCK=threading.Lock()
+
+def auth_rate_limited(key,limit=10,window=900):
+    now=datetime.utcnow().timestamp()
+    with AUTH_ATTEMPTS_LOCK:
+        attempts=[t for t in AUTH_ATTEMPTS.get(key,[]) if now-t<window]
+        AUTH_ATTEMPTS[key]=attempts
+        if len(attempts)>=limit:return True
+        attempts.append(now)
+    return False
 
 
 def connect():
@@ -37,7 +50,7 @@ def connect():
         base=Path(DB_PATH);db_path=base.parent/f"{base.stem}_user_{int(user_id)}{base.suffix}"
     else:db_path=Path(DB_PATH)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(db_path)
+    db = sqlite3.connect(db_path, timeout=30)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
     return db
@@ -45,7 +58,7 @@ def connect():
 
 def connect_auth():
     Path(DB_PATH).parent.mkdir(parents=True,exist_ok=True)
-    db=sqlite3.connect(DB_PATH);db.row_factory=sqlite3.Row;db.execute("PRAGMA foreign_keys=ON")
+    db=sqlite3.connect(DB_PATH,timeout=30);db.row_factory=sqlite3.Row;db.execute("PRAGMA foreign_keys=ON")
     return db
 
 
@@ -100,6 +113,12 @@ def create_session(db, user_id):
 
 def initialize():
     with connect() as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
+        existing={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        fresh_accounts="accounts" not in existing
+        fresh_catalogs="catalog_items" not in existing
+        migrate_old_budgets="budget_items" not in existing and "budgets" in existing
         db.executescript("""
         CREATE TABLE IF NOT EXISTS accounts(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, institution TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'Cuenta', currency TEXT NOT NULL DEFAULT 'ARS', opening REAL NOT NULL DEFAULT 0, include_net_worth INTEGER NOT NULL DEFAULT 1, financial_role TEXT NOT NULL DEFAULT 'General');
         CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY, date TEXT NOT NULL, type TEXT NOT NULL, account_id INTEGER NOT NULL REFERENCES accounts(id), currency TEXT NOT NULL, category TEXT NOT NULL, description TEXT NOT NULL, amount REAL NOT NULL CHECK(amount>0), related_id TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', investment_id INTEGER REFERENCES investments(id));
@@ -118,7 +137,11 @@ def initialize():
         CREATE TABLE IF NOT EXISTS app_sessions(token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES app_users(id) ON DELETE CASCADE, expires_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS password_resets(token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES app_users(id) ON DELETE CASCADE, expires_at TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS qr_logins(token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES app_users(id) ON DELETE CASCADE, expires_at TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS app_migrations(name TEXT PRIMARY KEY);
         """)
+        opcols={r[1] for r in db.execute("PRAGMA table_info(investment_ops)")}
+        for col,definition in (("before_state","TEXT NOT NULL DEFAULT ''"),("valuation_id","INTEGER"),("movement_id","INTEGER")):
+            if col not in opcols: db.execute(f"ALTER TABLE investment_ops ADD COLUMN {col} {definition}")
         user_columns={row[1] for row in db.execute("PRAGMA table_info(app_users)")}
         if "verified" not in user_columns:
             db.execute("ALTER TABLE app_users ADD COLUMN verified INTEGER NOT NULL DEFAULT 0")
@@ -137,18 +160,24 @@ def initialize():
             db.execute("CREATE TABLE budget_items(id INTEGER PRIMARY KEY, month TEXT NOT NULL, flow TEXT NOT NULL DEFAULT 'Gasto', category TEXT NOT NULL, reference TEXT NOT NULL DEFAULT '', amount REAL NOT NULL CHECK(amount>=0), UNIQUE(month,flow,category,reference))")
             db.execute("INSERT INTO budget_items(id,month,flow,category,reference,amount) SELECT id,month,'Gasto',category,reference,amount FROM budget_items_legacy")
             db.execute("DROP TABLE budget_items_legacy")
-        db.execute("INSERT OR IGNORE INTO budget_items(month,flow,category,reference,amount) SELECT month,'Gasto',category,'',amount FROM budgets")
+        if migrate_old_budgets: db.execute("INSERT OR IGNORE INTO budget_items(month,flow,category,reference,amount) SELECT month,'Gasto',category,'',amount FROM budgets")
         db.execute("UPDATE investments SET invested=CASE WHEN principal>0 THEN principal ELSE ROUND(units*price,2) END WHERE invested=0")
         db.execute("UPDATE movements SET type='Ajuste -' WHERE type='Aporte a inversión'")
         db.execute("UPDATE movements SET type='Ajuste +' WHERE type='Retiro de inversión'")
         db.execute("INSERT INTO investment_valuations(investment_id,date,value,units,price,note) SELECT id,COALESCE(NULLIF(price_date,''),?),ROUND(units*price,2),units,price,'Valor inicial migrado' FROM investments WHERE units*price>0 AND NOT EXISTS(SELECT 1 FROM investment_valuations v WHERE v.investment_id=investments.id)",(date.today().isoformat(),))
         defaults={"currencies":["ARS","USD","EUR"],"categories":["Sin categoría","Vivienda","Alimentación","Transporte","Servicios","Salud","Ocio","Educación","Salario","Intereses","Inversiones","Transferencia"],"account_types":["Banco","Billetera","Efectivo","Broker","Otro"],"investment_types":["Fondo común de inversión","Plazo fijo","Acción","ETF","CEDEAR","Bono","Criptomoneda","Otro"]}
-        for kind,names in defaults.items():
-            db.executemany("INSERT OR IGNORE INTO catalog_items(kind,name) VALUES(?,?)",[(kind,name) for name in names])
+        if fresh_catalogs:
+            for kind,names in defaults.items():
+                db.executemany("INSERT OR IGNORE INTO catalog_items(kind,name) VALUES(?,?)",[(kind,name) for name in names])
         db.execute("INSERT OR IGNORE INTO movement_link_rules(movement_type,target_type,enabled,required) VALUES('Reintegro','Egreso',1,1)")
-        for kind,table,column in (("currencies","accounts","currency"),("currencies","movements","currency"),("currencies","investments","currency"),("categories","movements","category"),("categories","budgets","category"),("account_types","accounts","kind"),("investment_types","investments","kind")):
-            db.execute(f"INSERT OR IGNORE INTO catalog_items(kind,name) SELECT ?,{column} FROM {table} WHERE {column}<>''",(kind,))
-        if db.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 0:
+        if fresh_catalogs:
+            for kind,table,column in (("currencies","accounts","currency"),("currencies","movements","currency"),("currencies","investments","currency"),("categories","movements","category"),("categories","budgets","category"),("account_types","accounts","kind"),("investment_types","investments","kind")):
+                db.execute(f"INSERT OR IGNORE INTO catalog_items(kind,name) SELECT ?,{column} FROM {table} WHERE {column}<>''",(kind,))
+        if not db.execute("SELECT 1 FROM app_migrations WHERE name='reference_catalog_v1'").fetchone():
+            db.execute("INSERT OR IGNORE INTO catalog_items(kind,name) SELECT 'references',description FROM movements WHERE TRIM(description)<>''")
+            db.execute("INSERT OR IGNORE INTO catalog_items(kind,name) SELECT 'references',reference FROM budget_items WHERE TRIM(reference)<>''")
+            db.execute("INSERT INTO app_migrations(name) VALUES('reference_catalog_v1')")
+        if fresh_accounts:
             db.executemany("INSERT INTO accounts(name,institution,kind,currency,opening) VALUES(?,?,?,?,?)", [("Efectivo", "", "Efectivo", "ARS", 0), ("Cuenta bancaria", "", "Banco", "ARS", 0), ("Billetera virtual", "", "Billetera", "ARS", 0)])
 
 
@@ -166,12 +195,14 @@ def is_paired_transfer(t):
 
 def bootstrap(period=None):
     today = date.today().isoformat()
-    month = period if period and len(period)==7 and period[4:5]=="-" else today[:7]
+    if period and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])",str(period)): raise ValueError("El período debe tener formato AAAA-MM válido.")
+    month = period if period else today[:7]
     with connect() as db:
         accounts = rows(db, "SELECT * FROM accounts ORDER BY name")
         movements = rows(db, "SELECT m.*,a.name account,i.name investment FROM movements m JOIN accounts a ON a.id=m.account_id LEFT JOIN investments i ON i.id=m.investment_id ORDER BY m.date DESC,m.id DESC")
-        for account in accounts:
-            account["balance"] = round(account["opening"] + sum(signed(m["type"], m["amount"]) for m in movements if m["account_id"] == account["id"]), 2)
+        balances=defaultdict(float)
+        for m in movements: balances[m["account_id"]]+=signed(m["type"],m["amount"])
+        for account in accounts: account["balance"] = round(account["opening"]+balances[account["id"]],2)
         month_moves = [m for m in movements if m["date"][:7] == month]
         income = sum(m["amount"] for m in month_moves if m["currency"] == "ARS" and m["type"] == "Ingreso")
         investment_returns = sum(m["amount"] for m in month_moves if m["currency"] == "ARS" and m["type"] == "Rendimiento")
@@ -184,21 +215,29 @@ def bootstrap(period=None):
             inv["gain"] = round(inv["value"]-inv["invested"],2)
             inv["return_pct"] = round(inv["gain"]/inv["invested"]*100,2) if inv["invested"] else None
             inv["valuations"] = rows(db,"SELECT id,date,value,units,price,note FROM investment_valuations WHERE investment_id=? ORDER BY date DESC,id DESC",(inv["id"],))
-            inv["operations"] = rows(db,"SELECT o.*,COALESCE(a.name,'') account FROM investment_ops o LEFT JOIN accounts a ON a.id=o.account_id WHERE o.investment_id=? ORDER BY o.date DESC,o.id DESC",(inv["id"],))
+            # Derivá la variación de cada punto contra la valuación inmediatamente anterior.
+            # Así el listado y el gráfico reciben números calculados incluso para valuaciones antiguas.
+            for index,valuation in enumerate(inv["valuations"]):
+                previous=inv["valuations"][index+1] if index+1<len(inv["valuations"]) else None
+                difference=round(float(valuation["value"])-float(previous["value"]),2) if previous else None
+                valuation["difference"]=difference
+                valuation["percent"]=round(difference/float(previous["value"])*100,2) if previous and float(previous["value"]) else None
+            inv["operations"] = rows(db,"SELECT o.id,o.date,o.investment_id,o.operation,o.units,o.price,o.amount,o.fee,o.account_id,o.notes,COALESCE(a.name,'') account FROM investment_ops o LEFT JOIN accounts a ON a.id=o.account_id WHERE o.investment_id=? ORDER BY o.date DESC,o.id DESC",(inv["id"],))
         budgets = rows(db, "SELECT * FROM budget_items WHERE month=? ORDER BY category,reference", (month,))
         matches_reference=lambda description,reference: str(description or "").strip().casefold()==str(reference or "").strip().casefold()
-        for budget in budgets:
-            category_items=[b for b in budgets if b["flow"]==budget["flow"] and b["category"]==budget["category"] and b["reference"]]
-            eligible_types=("Egreso","Reintegro") if budget["flow"]=="Gasto" else ("Ingreso","Rendimiento")
-            spent = sum((m["amount"] if m["type"] in ("Egreso","Ingreso","Rendimiento") else -m["amount"] if m["type"]=="Reintegro" else 0) for m in month_moves if m["currency"] == "ARS" and m["category"] == budget["category"] and m["type"] in eligible_types and ((matches_reference(m["description"],budget["reference"])) if budget["reference"] else not any(matches_reference(m["description"],item["reference"]) for item in category_items)))
-            budget["spent"] = round(spent, 2)
         budget_history=rows(db,"SELECT * FROM budget_items ORDER BY month,category,reference")
-        for budget in budget_history:
-            budget_moves=[m for m in movements if m["date"][:7]==budget["month"]]
-            category_items=[b for b in budget_history if b["month"]==budget["month"] and b["flow"]==budget["flow"] and b["category"]==budget["category"] and b["reference"]]
-            eligible_types=("Egreso","Reintegro") if budget["flow"]=="Gasto" else ("Ingreso","Rendimiento")
-            spent=sum((m["amount"] if m["type"] in ("Egreso","Ingreso","Rendimiento") else -m["amount"] if m["type"]=="Reintegro" else 0) for m in budget_moves if m["currency"]=="ARS" and m["category"]==budget["category"] and m["type"] in eligible_types and ((matches_reference(m["description"],budget["reference"])) if budget["reference"] else not any(matches_reference(m["description"],item["reference"]) for item in category_items)))
-            budget["spent"]=round(spent,2)
+        actual=defaultdict(float);refs=defaultdict(set)
+        for b in budget_history:
+            if b["reference"]: refs[(b["month"],b["flow"],b["category"])].add(b["reference"].strip().casefold())
+        for m in movements:
+            flow="Gasto" if m["type"] in ("Egreso","Reintegro") else "Ingreso" if m["type"] in ("Ingreso","Rendimiento") else ""
+            if not flow or m["currency"]!="ARS": continue
+            key=(m["date"][:7],flow,m["category"]); value=-m["amount"] if m["type"]=="Reintegro" else m["amount"]
+            ref=m["description"].strip().casefold()
+            if ref in refs[key]: actual[key+(ref,)]+=value
+            else: actual[key+('',)]+=value
+        for budget in budget_history: budget["spent"]=round(actual[(budget["month"],budget["flow"],budget["category"],budget["reference"].strip().casefold())],2)
+        for budget in budgets: budget["spent"]=round(actual[(month,budget["flow"],budget["category"],budget["reference"].strip().casefold())],2)
         goals = rows(db, "SELECT * FROM goals ORDER BY id DESC")
         for goal in goals:
             sources=rows(db,"SELECT source_type,source_id FROM goal_sources WHERE goal_id=? ORDER BY source_type,source_id",(goal["id"],))
@@ -215,8 +254,6 @@ def bootstrap(period=None):
                 goal["saved"]=round(value,2)
         savings_plans=rows(db,"SELECT * FROM savings_plans WHERE month=?",(month,))
         savings_plans_history=rows(db,"SELECT * FROM savings_plans ORDER BY month")
-        db.execute("INSERT OR IGNORE INTO catalog_items(kind,name) SELECT 'references',description FROM movements WHERE TRIM(description)<>''")
-        db.execute("INSERT OR IGNORE INTO catalog_items(kind,name) SELECT 'references',reference FROM budget_items WHERE TRIM(reference)<>''")
         catalogs={kind:rows(db,"SELECT id,name FROM catalog_items WHERE kind=? ORDER BY name",(kind,)) for kind in ("currencies","categories","account_types","investment_types","references")}
         link_rules=rows(db,"SELECT movement_type,target_type,enabled,required FROM movement_link_rules ORDER BY movement_type")
         return {"today": today, "month": month, "accounts": accounts, "movements": movements, "income": round(income,2), "investment_returns":round(investment_returns,2), "expenses": round(expenses,2), "refunds": round(refunds,2), "spending": round(expenses-refunds,2), "budgets": budgets, "budget_history":budget_history, "savings_plans":savings_plans, "savings_plans_history":savings_plans_history, "goals": goals, "investments": investments, "catalogs":catalogs, "link_rules":link_rules}
@@ -224,7 +261,16 @@ def bootstrap(period=None):
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
-        print("%s - %s" % (self.address_string(), fmt % args))
+        safe=(fmt % args).split("?",1)[0]
+        print("%s - %s" % (self.address_string(), safe))
+
+    def end_headers(self):
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("X-Frame-Options","DENY")
+        self.send_header("Referrer-Policy","strict-origin-when-cross-origin")
+        self.send_header("Permissions-Policy","camera=(), microphone=(), geolocation=()")
+        self.send_header("Content-Security-Policy","default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'")
+        super().end_headers()
 
     def send_json(self, data, status=200):
         body = json.dumps(data, ensure_ascii=False).encode()
@@ -256,8 +302,15 @@ class Handler(BaseHTTPRequestHandler):
         self.auth_cookie=f"ft_session={token}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}"
 
     def auth_post(self,path,data):
+        ip=self.client_address[0]
+        rate_key=f"{ip}:{path}:{str(data.get('email','')).strip().lower()}"
+        if path in ("/api/auth/login","/api/auth/register","/api/auth/recovery","/api/auth/verify-email") and auth_rate_limited(rate_key,5 if path.endswith(("register","recovery","verify-email")) else 10):
+            return self.send_json({"error":"Demasiados intentos. Esperá unos minutos y reintentá."},429)
         if path=="/api/auth/register":
             if self.current_user():return self.send_json({"error":"Cerrá sesión antes de crear otro usuario."},409)
+            if os.environ.get("ALLOW_REGISTRATION","false").lower() not in ("1","true","yes","on"):
+                with connect_auth() as auth:
+                    if auth.execute("SELECT 1 FROM app_users LIMIT 1").fetchone():return self.send_json({"error":"El registro de usuarios está desactivado. Configurá ALLOW_REGISTRATION=true en Docker para habilitarlo."},403)
             first=str(data.get("first_name","")).strip();last=str(data.get("last_name","")).strip();email=str(data.get("email","")).strip().lower();password=str(data.get("password", ""))
             if not first or not last or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email): raise ValueError("Completá nombre, apellido y un correo válido.")
             if len(password)<8: raise ValueError("La contraseña debe tener al menos 8 caracteres.")
@@ -329,8 +382,8 @@ class Handler(BaseHTTPRequestHandler):
                 if user:
                     token=secrets.token_urlsafe(32);expires=(datetime.utcnow()+timedelta(minutes=30)).isoformat()
                     db.execute("INSERT INTO password_resets(token_hash,user_id,expires_at) VALUES(?,?,?)",(token_digest(token),user["id"],expires))
-                    host=self.headers.get("Host","localhost:8080");scheme="https" if self.headers.get("X-Forwarded-Proto")=="https" else "http"
-                    try:send_recovery_email(user["email"],f"{scheme}://{host}/?reset={token}")
+                    base=os.environ.get("BASE_URL","http://localhost:8080").rstrip("/")
+                    try:send_recovery_email(user["email"],f"{base}/?reset={token}")
                     except (RuntimeError,OSError,smtplib.SMTPException) as exc:return self.send_json({"error":str(exc)},503)
             return self.send_json({"ok":True,"message":"Si el correo corresponde a la cuenta, enviamos un enlace para restablecer la contraseña."})
         if path=="/api/auth/reset":
@@ -345,7 +398,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self.require_login():return
             user=self.current_user();token=secrets.token_urlsafe(24);expires=(datetime.utcnow()+timedelta(minutes=2)).isoformat()
             with connect_auth() as db:db.execute("INSERT INTO qr_logins(token_hash,user_id,expires_at) VALUES(?,?,?)",(token_digest(token),user["id"],expires))
-            host=self.headers.get("Host","localhost:8080");scheme="https" if self.headers.get("X-Forwarded-Proto")=="https" else "http";url=f"{scheme}://{host}/?pair={token}"
+            base=os.environ.get("BASE_URL","http://localhost:8080").rstrip("/");url=f"{base}/?pair={token}"
             return self.send_json({"url":url,"expires_in":120})
         if path=="/api/auth/qr/claim":
             token=str(data.get("token", ""))
@@ -381,7 +434,7 @@ class Handler(BaseHTTPRequestHandler):
                 if parsed.scheme not in ("http","https") or not parsed.netloc or parsed.path not in ("/","") or parsed.username or parsed.password:return self.send_json({"error":"La dirección del QR no es válida."},400)
                 url=target.rstrip("/")+"/?pair="+token
             else:
-                host=self.headers.get("Host","localhost:8080");scheme="https" if self.headers.get("X-Forwarded-Proto")=="https" else "http";url=f"{scheme}://{host}/?pair={token}"
+                base=os.environ.get("BASE_URL","http://localhost:8080").rstrip("/");url=f"{base}/?pair={token}"
             image=qrcode.make(url,image_factory=SvgPathImage);output=io.BytesIO();image.save(output);body=output.getvalue()
             self.send_response(200);self.send_header("Content-Type","image/svg+xml");self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body);return
         if path not in ("/",) and path.startswith("/api/") and path not in ("/api/auth/status",):
@@ -390,7 +443,8 @@ class Handler(BaseHTTPRequestHandler):
             if not self.require_login():return
         if path == "/api/bootstrap":
             period=parse_qs(urlparse(self.path).query).get("period",[None])[0]
-            return self.send_json(bootstrap(period))
+            try:return self.send_json(bootstrap(period))
+            except ValueError as exc:return self.send_json({"error":str(exc)},400)
         if path == "/api/export.xlsx":
             payload=export_workbook()
             self.send_response(200)
@@ -403,8 +457,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error":"No encontrado"}, 404)
         content_type = {".html":"text/html; charset=utf-8", ".js":"text/javascript; charset=utf-8", ".css":"text/css; charset=utf-8", ".json":"application/manifest+json", ".svg":"image/svg+xml"}.get(candidate.suffix, "application/octet-stream")
         body = candidate.read_bytes()
+        etag='"'+hashlib.sha256(body).hexdigest()[:24]+'"'
+        if self.headers.get("If-None-Match")==etag:
+            self.send_response(304);self.send_header("ETag",etag);self.end_headers();return
+        compressed="gzip" in self.headers.get("Accept-Encoding","").lower() and len(body)>512
+        if compressed: body=gzip.compress(body)
         self.send_response(200)
         self.send_header("Content-Type", content_type)
+        self.send_header("ETag",etag)
+        self.send_header("Cache-Control","no-cache" if candidate.suffix==".html" else "public, max-age=3600")
+        self.send_header("Vary","Accept-Encoding")
+        if compressed:self.send_header("Content-Encoding","gzip")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -467,7 +530,7 @@ class Handler(BaseHTTPRequestHandler):
                     name = required(data, "name")
                     ensure_catalog(db,"account_types",data.get("kind","Banco")); ensure_catalog(db,"currencies",data.get("currency","ARS"))
                     role=account_financial_role(data.get("financial_role","General"))
-                    db.execute("INSERT INTO accounts(name,institution,kind,currency,opening,financial_role) VALUES(?,?,?,?,?,?)", (name, data.get("institution",""), data.get("kind","Banco"), data.get("currency","ARS"), number(data.get("opening",0),"saldo inicial", allow_zero=True),role))
+                    db.execute("INSERT INTO accounts(name,institution,kind,currency,opening,financial_role) VALUES(?,?,?,?,?,?)", (name, data.get("institution",""), data.get("kind","Banco"), data.get("currency","ARS"), number(data.get("opening",0),"saldo inicial", allow_zero=True,allow_negative=True),role))
                 elif re.fullmatch(r"/api/accounts/\d+/adjust",path):
                     adjust_account(db,int(path.split("/")[3]),data)
                 elif path.startswith("/api/catalogs/"):
@@ -489,7 +552,7 @@ class Handler(BaseHTTPRequestHandler):
                     db.execute("INSERT INTO budget_items(month,flow,category,reference,amount) VALUES(?,?,?,?,?) ON CONFLICT(month,flow,category,reference) DO UPDATE SET amount=excluded.amount", (month,flow,category,str(data.get("reference","")).strip(),number(data.get("amount"),"presupuesto",allow_zero=True)))
                 elif path == "/api/goals":
                     ensure_catalog(db,"currencies",data.get("currency","ARS"))
-                    cur=db.execute("INSERT INTO goals(name,target,currency,due_date,saved) VALUES(?,?,?,?,?)", (required(data,"name"), number(data.get("target"),"meta"), data.get("currency","ARS"), data.get("due_date",""), number(data.get("saved",0),"ahorro asignado",allow_zero=True)))
+                    cur=db.execute("INSERT INTO goals(name,target,currency,due_date,saved) VALUES(?,?,?,?,?)", (required(data,"name"), number(data.get("target"),"meta"), data.get("currency","ARS"), validate_optional_date(data.get("due_date",""),"vencimiento"), number(data.get("saved",0),"ahorro asignado",allow_zero=True)))
                     save_goal_sources(db,cur.lastrowid,data)
                 elif path=="/api/savings-plans":
                     month=required(data,"month")[:7];validate_month(month);currency=data.get("currency","ARS");ensure_catalog(db,"currencies",currency)
@@ -503,12 +566,21 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     return self.send_json({"error":"Ruta no encontrada"}, 404)
             self.send_json((bootstrap() | valuation_result) if valuation_result else bootstrap(), 201)
-        except (ValueError, sqlite3.IntegrityError, KeyError) as exc:
+        except (ValueError, sqlite3.IntegrityError, KeyError, TypeError, OverflowError) as exc:
             self.send_json({"error":str(exc)}, 400)
+        except sqlite3.OperationalError:
+            self.send_json({"error":"La base de datos está ocupada. Esperá un momento y reintentá."},503)
+        except Exception:
+            self.send_json({"error":"Ocurrió un error interno. Intentá nuevamente."},500)
 
     def do_DELETE(self):
         if not self.require_login():return
         path = urlparse(self.path).path.strip("/").split("/")
+        if len(path)==3 and path[:2]==["api","investment-ops"] and path[2].isdigit():
+            try:
+                with connect() as db: reverse_latest_investment_op(db,int(path[2]))
+                return self.send_json(bootstrap())
+            except (ValueError,sqlite3.IntegrityError) as exc:return self.send_json({"error":str(exc)},400)
         tables={"movements":"movements", "budgets":"budget_items", "savings-plans":"savings_plans", "goals":"goals", "investments":"investments", "accounts":"accounts"}
         if len(path)==4 and path[:2]==["api","catalogs"] and path[2] in ("currencies","categories","account_types","investment_types","references") and path[3].isdigit():
             self.delete_catalog(path[2],int(path[3])); return
@@ -595,9 +667,10 @@ class Handler(BaseHTTPRequestHandler):
         if kind not in allowed: raise ValueError("El tipo elegido no se puede aplicar en lote; elegí un tipo que no requiera vínculo.")
         if not ids or len(ids)>1000: raise ValueError("Seleccioná entre 1 y 1000 movimientos.")
         with connect() as db:
-            marks=','.join('?' for _ in ids);selected=rows(db,f"SELECT id,type,related_id FROM movements WHERE id IN ({marks})",tuple(ids))
+            marks=','.join('?' for _ in ids);selected=rows(db,f"SELECT id,type,related_id,investment_id FROM movements WHERE id IN ({marks})",tuple(ids))
             if len(selected)!=len(ids): raise ValueError("No se encontraron todos los movimientos seleccionados.")
             if any(is_paired_transfer(m["type"]) for m in selected): raise ValueError("No se puede cambiar masivamente el tipo de una transferencia o cambio de moneda vinculado.")
+            if any(m["investment_id"] for m in selected): raise ValueError("No se puede cambiar el tipo de movimientos vinculados a inversiones en lote; primero corregilos individualmente.")
             for movement in selected:
                 if movement["type"]=="Egreso" and db.execute("SELECT 1 FROM movements WHERE related_id=? LIMIT 1",(str(movement["id"]),)).fetchone(): raise ValueError("La selección incluye un egreso vinculado a un reintegro. Conservá su tipo o quitá primero el vínculo.")
             marks=','.join('?' for _ in ids)
@@ -606,6 +679,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         if not self.require_login():return
         path=urlparse(self.path).path.strip("/").split("/")
+        if len(path)==3 and path[:2]==["api","investment-ops"] and path[2].isdigit():
+            try:
+                data=self.body()
+                with connect() as db:
+                    old=reverse_latest_investment_op(db,int(path[2]));data["investment_id"]=old["investment_id"];create_investment_op(db,data)
+                return self.send_json(bootstrap())
+            except (ValueError,sqlite3.IntegrityError,KeyError,TypeError) as exc:return self.send_json({"error":str(exc)},400)
         if len(path)==3 and path[:2]==["api","savings-plans"] and path[2].isdigit():
             try:
                 data=self.body();month=required(data,"month")[:7];validate_month(month);currency=data.get("currency","ARS")
@@ -626,7 +706,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 data=self.body()
                 with connect() as db:
-                    ensure_catalog(db,"currencies",data.get("currency","ARS"));goal_id=int(path[2]);cur=db.execute("UPDATE goals SET name=?,target=?,currency=?,due_date=?,saved=? WHERE id=?",(required(data,"name"),number(data.get("target"),"meta"),data.get("currency","ARS"),data.get("due_date",""),number(data.get("saved",0),"ahorro asignado",allow_zero=True),goal_id))
+                    ensure_catalog(db,"currencies",data.get("currency","ARS"));goal_id=int(path[2]);cur=db.execute("UPDATE goals SET name=?,target=?,currency=?,due_date=?,saved=? WHERE id=?",(required(data,"name"),number(data.get("target"),"meta"),data.get("currency","ARS"),validate_optional_date(data.get("due_date",""),"vencimiento"),number(data.get("saved",0),"ahorro asignado",allow_zero=True),goal_id))
                     if not cur.rowcount:return self.send_json({"error":"No se encontró el objetivo."},404)
                     save_goal_sources(db,goal_id,data)
                 return self.send_json(bootstrap())
@@ -658,7 +738,7 @@ class Handler(BaseHTTPRequestHandler):
                 ensure_catalog(db,"account_types",kind); ensure_catalog(db,"currencies",currency)
                 if currency!=current["currency"] and (db.execute("SELECT 1 FROM movements WHERE account_id=? LIMIT 1",(account_id,)).fetchone() or db.execute("SELECT 1 FROM investment_ops WHERE account_id=? LIMIT 1",(account_id,)).fetchone()):
                     raise ValueError("No podés cambiar la moneda de una cuenta que ya tiene operaciones.")
-                db.execute("UPDATE accounts SET name=?,institution=?,kind=?,currency=?,opening=?,financial_role=? WHERE id=?",(required(data,"name"),data.get("institution",""),kind,currency,number(data.get("opening",0),"saldo inicial",allow_zero=True),financial_role,account_id))
+                db.execute("UPDATE accounts SET name=?,institution=?,kind=?,currency=?,opening=?,financial_role=? WHERE id=?",(required(data,"name"),data.get("institution",""),kind,currency,number(data.get("opening",0),"saldo inicial",allow_zero=True,allow_negative=True),financial_role,account_id))
                 if data.get("balance") not in (None,""):
                     adjust_account(db,account_id,{"balance":data["balance"],"description":data.get("adjustment_description") or "Ajuste de saldo"})
             self.send_json(bootstrap())
@@ -712,7 +792,7 @@ class Handler(BaseHTTPRequestHandler):
             if not item: return self.send_json({"error":"No se encontró el elemento."},404)
             name=item["name"]
             if kind=="references":
-                db.execute("UPDATE movements SET description='' WHERE description=?",(name,))
+                # La referencia es un catálogo de sugerencias: eliminarla no modifica el historial.
                 old_items=rows(db,"SELECT id,month,flow,category,amount FROM budget_items WHERE reference=?",(name,))
                 for line in old_items:
                     existing=db.execute("SELECT id FROM budget_items WHERE month=? AND flow=? AND category=? AND reference='' AND id<>?",(line["month"],line["flow"],line["category"],line["id"])).fetchone()
@@ -803,7 +883,7 @@ FIELD_ALIASES={
     "related_id":{"id relacionado","movimiento relacionado","related id","id de movimiento relacionado"},
     "notes":{"notas","notes","observaciones"},
 }
-FIELD_LABELS={"date":"Fecha","type":"Tipo","account":"Cuenta","currency":"Moneda","category":"Categoría","description":"Descripción / referencia","amount":"Monto","related_id":"Movimiento relacionado","notes":"Notas"}
+FIELD_LABELS={"date":"Fecha","type":"Tipo","account":"Cuenta","currency":"Moneda","category":"Categoría","description":"Descripción / referencia","amount":"Monto","related_id":"Movimiento relacionado","investment":"Instrumento de inversión","notes":"Notas"}
 
 
 def normalize_text(value):
@@ -833,9 +913,12 @@ def inspect_workbook(sheets):
 
 
 def excel_date(value):
+    if isinstance(value,str) and re.fullmatch(r"\d{8}",value.strip()):
+        try:return datetime.strptime(value.strip(),"%Y%m%d").date().isoformat()
+        except ValueError:raise ValueError("fecha inválida")
     if isinstance(value,(int,float)) or (isinstance(value,str) and re.fullmatch(r"\d+(\.\d+)?",value.strip())):
         serial=float(value)
-        if serial>20000: return (datetime(1899,12,30)+timedelta(days=serial)).date().isoformat()
+        if 20000<serial<100000: return (datetime(1899,12,30)+timedelta(days=serial)).date().isoformat()
     text=str(value or "").strip()
     try: return datetime.fromisoformat(text.replace("Z","+00:00")).date().isoformat()
     except ValueError: pass
@@ -871,7 +954,7 @@ def excel_amount(value):
             elif len(parts)==2:
                 left,right=parts
                 if not left or not right: raise ValueError("monto inválido")
-                if len(right)==3 and len(left)<=3: text=left+right
+                if len(right)==3 and len(left)<=3 and left!="0": text=left+right
                 else: text=left+"."+right
         amount=float(text)
         if negative: amount=-amount
@@ -941,11 +1024,13 @@ def validate_import(sheets,sheet_name,mapping,catalog_mapping=None,create_catalo
     except (TypeError,ValueError): raise ValueError("Revisá las columnas seleccionadas.")
     with connect() as db:
         accounts=rows(db,"SELECT id,name,currency FROM accounts")
+        investments=rows(db,"SELECT id,name,currency FROM investments")
         currencies={normalize_text(x["name"]):x["name"] for x in rows(db,"SELECT name FROM catalog_items WHERE kind='currencies'")}
         categories={normalize_text(x["name"]):x["name"] for x in rows(db,"SELECT name FROM catalog_items WHERE kind='categories'")}
         old_moves=rows(db,"SELECT id,type,currency,description FROM movements")
         rule=db.execute("SELECT target_type,enabled,required FROM movement_link_rules WHERE movement_type='Reintegro'").fetchone()
     account_map={normalize_text(a["name"]):a for a in accounts}
+    investment_map={normalize_text(i["name"]):i for i in investments}
     errors=[]; parsed=[]; total=0
     def get(cells,key):
         idx=colmap.get(key)
@@ -975,6 +1060,12 @@ def validate_import(sheets,sheet_name,mapping,catalog_mapping=None,create_catalo
         try: rec["amount"]=excel_amount(get(cells,"amount"))
         except (ValueError,TypeError,OverflowError): problems.append("Monto inválido.")
         rec["notes"]=str(get(cells,"notes") or "").strip()
+        rec["investment_id"]=None
+        if rec["type"] in ("Invertir","Retirar inversión"):
+            instrument=investment_map.get(normalize_text(get(cells,"investment")))
+            if not instrument: problems.append("Falta o no coincide el instrumento de inversión.")
+            elif account and instrument["currency"]!=account["currency"]: problems.append("La moneda del instrumento no coincide con la cuenta.")
+            else: rec["investment_id"]=instrument["id"]
         rec["related_id"]=""
         if problems: errors.append({"row":rec["_row"],"errors":problems})
         else: parsed.append(rec)
@@ -1084,12 +1175,12 @@ def commit_import(parsed,create_catalogs=None,skip_rows=None):
 def export_workbook():
     with connect() as db:
         sheets={
-            "Movimientos":[["ID","Fecha","Tipo","Cuenta","Moneda","Categoría","Referencia","Monto","ID relacionado","Notas"]]+[[m["id"],m["date"],m["type"],m["account"],m["currency"],m["category"],m["description"],m["amount"],m["related_id"],m["notes"]] for m in rows(db,"SELECT m.*,a.name account FROM movements m JOIN accounts a ON a.id=m.account_id ORDER BY m.date,m.id")],
+            "Movimientos":[["ID","Fecha","Tipo","Cuenta","Moneda","Categoría","Referencia","Monto","ID relacionado","Notas","Instrumento"]]+[[m["id"],m["date"],m["type"],m["account"],m["currency"],m["category"],m["description"],m["amount"],m["related_id"],m["notes"],m["investment"] or ""] for m in rows(db,"SELECT m.*,a.name account,i.name investment FROM movements m JOIN accounts a ON a.id=m.account_id LEFT JOIN investments i ON i.id=m.investment_id ORDER BY m.date,m.id")],
             "Cuentas":[["ID","Nombre","Institución","Tipo","Moneda","Saldo inicial","Incluir en patrimonio","Uso financiero"]]+[[a["id"],a["name"],a["institution"],a["kind"],a["currency"],a["opening"],a["include_net_worth"],a["financial_role"]] for a in rows(db,"SELECT * FROM accounts ORDER BY id")],
             "Presupuestos":[["ID","Mes","Flujo","Categoría","Referencia","Presupuesto"]]+[[b["id"],b["month"],b["flow"],b["category"],b["reference"],b["amount"]] for b in rows(db,"SELECT * FROM budget_items ORDER BY month,flow,category,reference")],
             "Planes de ahorro":[["ID","Mes","Monto","Moneda"]]+[[p["id"],p["month"],p["amount"],p["currency"]] for p in rows(db,"SELECT * FROM savings_plans ORDER BY month")],
             "Objetivos":[["ID","Objetivo","Meta","Moneda","Fecha objetivo","Ahorro asignado"]]+[[g["id"],g["name"],g["target"],g["currency"],g["due_date"],g["saved"]] for g in rows(db,"SELECT * FROM goals ORDER BY id")],
-            "Inversiones":[["ID","Instrumento","Tipo","Ticker","Broker","Moneda","Unidades","Precio","Fecha valuación"]]+[[i["id"],i["name"],i["kind"],i["ticker"],i["broker"],i["currency"],i["units"],i["price"],i["price_date"]] for i in rows(db,"SELECT * FROM investments ORDER BY id")],
+            "Inversiones":[["ID","Instrumento","Tipo","Ticker","Broker","Moneda","Unidades","Precio","Fecha valuación","Valor manual","Capital","Días","Tasa anual","Fecha inicio","Vencimiento","Invertido"]]+[[i["id"],i["name"],i["kind"],i["ticker"],i["broker"],i["currency"],i["units"],i["price"],i["price_date"],i["manual_value"],i["principal"],i["term_days"],i["annual_rate"],i["start_date"],i["maturity_date"],i["invested"]] for i in rows(db,"SELECT * FROM investments ORDER BY id")],
             "Operaciones inversión":[["ID","Fecha","Instrumento","Operación","Unidades","Precio","Importe","Comisión","Cuenta","Notas"]]+[[o["id"],o["date"],o["instrument"],o["operation"],o["units"],o["price"],o["amount"],o["fee"],o["account"],o["notes"]] for o in rows(db,"SELECT o.*,i.name instrument,COALESCE(a.name,'') account FROM investment_ops o JOIN investments i ON i.id=o.investment_id LEFT JOIN accounts a ON a.id=o.account_id ORDER BY o.date,o.id")],
         }
         for kind,title in (("currencies","Monedas"),("categories","Categorías"),("references","Referencias"),("account_types","Tipos de cuenta"),("investment_types","Tipos de inversión")):
@@ -1130,6 +1221,11 @@ def required(data, key):
     if not value:
         raise ValueError(f"El campo {key} es obligatorio.")
     return value
+
+def validate_optional_date(value,label):
+    if value in (None,""): return ""
+    try: return datetime.strptime(str(value),"%Y-%m-%d").date().isoformat()
+    except (ValueError,TypeError): raise ValueError(f"La fecha de {label} no es válida.")
 
 def normalize_label(value):
     return "".join(char for char in unicodedata.normalize("NFD",str(value or "").casefold().strip()) if unicodedata.category(char)!="Mn")
@@ -1247,10 +1343,10 @@ def update_movement(db,movement_id,data):
     db.execute("UPDATE movements SET date=?,type=?,account_id=?,currency=?,category=?,description=?,amount=?,related_id=?,notes=?,investment_id=? WHERE id=?",(movement_date,kind,account_id,currency,category,description,amount,related_id,notes,new_investment_id,movement_id))
 
 
-def number(value, label, allow_zero=False):
+def number(value, label, allow_zero=False, allow_negative=False):
     try: n=float(str(value).replace(",","."))
     except (TypeError,ValueError): raise ValueError(f"Ingresá un {label} válido.")
-    if not math.isfinite(n) or (n < 0 if allow_zero else n <= 0): raise ValueError(f"El {label} debe ser {'cero o mayor' if allow_zero else 'mayor que cero'}.")
+    if not math.isfinite(n) or (not allow_negative and (n < 0 if allow_zero else n <= 0)): raise ValueError(f"El {label} debe ser {'un número válido' if allow_negative else 'cero o mayor' if allow_zero else 'mayor que cero'}.")
     return n
 
 
@@ -1273,6 +1369,8 @@ def create_movement(db, data, related=""):
     elif related_id:
         raise ValueError("Este tipo de movimiento no admite vínculos configurados.")
     amount=number(data.get("amount"),"monto")
+    try: datetime.strptime(data.get("date",date.today().isoformat()),"%Y-%m-%d")
+    except (ValueError,TypeError): raise ValueError("La fecha del movimiento no es válida.")
     investment_id=data.get("investment_id")
     if kind in ("Invertir","Retirar inversión"):
         if not investment_id: raise ValueError("Elegí un instrumento de inversión.")
@@ -1306,7 +1404,10 @@ def transfer(db, data):
     currencies=[r[0] for r in db.execute("SELECT currency FROM accounts WHERE id IN (?,?) ORDER BY id",(source,destination)).fetchall()]
     if currencies[0] != currencies[1] or currencies[0] != data.get("currency","ARS"): raise ValueError("Una transferencia debe usar cuentas con la misma moneda.")
     link="TR-"+date.today().strftime("%Y%m%d")+"-"+str(abs(hash((source,destination,amount,os.urandom(8)))))
-    common=(data.get("date",date.today().isoformat()),data.get("currency","ARS"),required(data,"description"),amount,link,data.get("notes",""))
+    movement_date=str(data.get("date",date.today().isoformat()))
+    try: datetime.strptime(movement_date,"%Y-%m-%d")
+    except (ValueError,TypeError): raise ValueError("La fecha de la transferencia no es válida.")
+    common=(movement_date,data.get("currency","ARS"),required(data,"description"),amount,link,data.get("notes",""))
     db.execute("INSERT INTO movements(date,type,account_id,currency,category,description,amount,related_id,notes) VALUES(?, 'Transferencia -', ?, ?, 'Transferencia', ?, ?, ?, ?)",(common[0],source,common[1],common[2],amount,link,common[5]))
     db.execute("INSERT INTO movements(date,type,account_id,currency,category,description,amount,related_id,notes) VALUES(?, 'Transferencia +', ?, ?, 'Transferencia', ?, ?, ?, ?)",(common[0],destination,common[1],common[2],amount,link,common[5]))
 
@@ -1347,7 +1448,7 @@ def exchange_notes(user_notes,source_currency,destination_currency,source_amount
 def adjust_account(db,account_id,data):
     account=db.execute("SELECT * FROM accounts WHERE id=?",(account_id,)).fetchone()
     if not account: raise ValueError("No se encontró la cuenta que querés ajustar.")
-    target=number(data.get("balance"),"saldo real",allow_zero=True)
+    target=number(data.get("balance"),"saldo real",allow_zero=True,allow_negative=True)
     current=account["opening"]+sum(signed(m["type"],m["amount"]) for m in rows(db,"SELECT type,amount FROM movements WHERE account_id=?",(account_id,)))
     difference=round(target-current,2)
     if abs(difference)<0.005: return
@@ -1434,6 +1535,8 @@ def update_investment(db,investment_id,data):
 
 def create_investment_op(db, data):
     inv_id=int(data.get("investment_id",0)); inv=db.execute("SELECT * FROM investments WHERE id=?",(inv_id,)).fetchone()
+    try: datetime.strptime(str(data.get("date",date.today().isoformat())),"%Y-%m-%d")
+    except (ValueError,TypeError): raise ValueError("La fecha de la operación no es válida.")
     if not inv: raise ValueError("Elegí una inversión válida.")
     op=required(data,"operation"); valid={"Compra/suscripción","Venta/rescate","Dividendo/distribución","Comisión","Ajuste"}
     if op not in valid: raise ValueError("Tipo de operación de inversión inválido.")
@@ -1445,7 +1548,8 @@ def create_investment_op(db, data):
         if account["currency"] != inv["currency"]: raise ValueError("La cuenta y el instrumento deben usar la misma moneda.")
     if op=="Venta/rescate" and units>inv["units"]: raise ValueError("La cantidad vendida supera las unidades disponibles.")
     if not account_id: raise ValueError("Elegí la cuenta que recibe o aporta el dinero.")
-    db.execute("INSERT INTO investment_ops(date,investment_id,operation,units,price,amount,fee,account_id,notes) VALUES(?,?,?,?,?,?,?,?,?)",(data.get("date",date.today().isoformat()),inv_id,op,units,price,amount,fee,account_id,data.get("notes","")))
+    before={k:inv[k] for k in ("units","price","price_date","manual_value","principal","term_days","annual_rate","start_date","maturity_date","invested")}
+    op_cursor=db.execute("INSERT INTO investment_ops(date,investment_id,operation,units,price,amount,fee,account_id,notes,before_state) VALUES(?,?,?,?,?,?,?,?,?,?)",(data.get("date",date.today().isoformat()),inv_id,op,units,price,amount,fee,account_id,data.get("notes",""),json.dumps(before)))
     delta=units if op=="Compra/suscripción" else -units if op=="Venta/rescate" else 0
     basis=float(inv["invested"] or 0)
     if op in ("Compra/suscripción","Comisión"): basis+=amount+fee
@@ -1462,16 +1566,36 @@ def create_investment_op(db, data):
         db.execute("UPDATE investments SET manual_value=?,principal=CASE WHEN ? THEN ? ELSE principal END,term_days=?,annual_rate=?,maturity_date=?,price_date=?,invested=? WHERE id=?",(value,int(fixed),basis,term_days,float(data.get("annual_rate",inv["annual_rate"]) or 0) if fixed else inv["annual_rate"],maturity,data.get("date",date.today().isoformat()),basis,inv_id))
     if fixed and investment_uses_units(inv["kind"]):
         db.execute("UPDATE investments SET term_days=?,annual_rate=?,maturity_date=? WHERE id=?",(term_days,float(data.get("annual_rate",inv["annual_rate"]) or 0),maturity,inv_id))
-    db.execute("INSERT INTO investment_valuations(investment_id,date,value,units,price,note) VALUES(?,?,?,?,?,?)",(inv_id,data.get("date",date.today().isoformat()),value,float(inv["units"] or 0)+delta if investment_uses_units(inv["kind"]) else 0,price if investment_uses_units(inv["kind"]) else 0,op))
+    valuation_cursor=db.execute("INSERT INTO investment_valuations(investment_id,date,value,units,price,note) VALUES(?,?,?,?,?,?)",(inv_id,data.get("date",date.today().isoformat()),value,float(inv["units"] or 0)+delta if investment_uses_units(inv["kind"]) else 0,price if investment_uses_units(inv["kind"]) else 0,op))
+    movement_id=None
     if account_id and op in ("Compra/suscripción","Venta/rescate","Dividendo/distribución","Comisión"):
         typ={"Compra/suscripción":"Ajuste -","Venta/rescate":"Ajuste +","Dividendo/distribución":"Rendimiento","Comisión":"Egreso"}[op]
         amt=amount+fee if op in ("Compra/suscripción","Comisión") else amount-fee if op=="Venta/rescate" else amount
         if amt<=0: raise ValueError("El importe neto debe ser mayor que cero.")
-        db.execute("INSERT INTO movements(date,type,account_id,currency,category,description,amount,notes) VALUES(?,?,?,?,?,?,?,?)",(data.get("date",date.today().isoformat()),typ,account_id,inv["currency"],"Inversiones",f"{op}: {inv['name']}",amt,data.get("notes","")))
+        movement_id=db.execute("INSERT INTO movements(date,type,account_id,currency,category,description,amount,notes) VALUES(?,?,?,?,?,?,?,?)",(data.get("date",date.today().isoformat()),typ,account_id,inv["currency"],"Inversiones",f"{op}: {inv['name']}",amt,data.get("notes",""))).lastrowid
+    db.execute("UPDATE investment_ops SET valuation_id=?,movement_id=? WHERE id=?",(valuation_cursor.lastrowid,movement_id,op_cursor.lastrowid))
+
+def reverse_latest_investment_op(db,op_id):
+    op=db.execute("SELECT * FROM investment_ops WHERE id=?",(op_id,)).fetchone()
+    if not op: raise ValueError("No se encontró la operación.")
+    latest=db.execute("SELECT id FROM investment_ops WHERE investment_id=? ORDER BY id DESC LIMIT 1",(op["investment_id"],)).fetchone()
+    if not latest or latest["id"]!=op_id: raise ValueError("Solo podés corregir la última operación del instrumento para conservar el historial coherente.")
+    if not op["before_state"]: raise ValueError("Esta operación antigua no tiene datos suficientes para revertirse automáticamente.")
+    before=json.loads(op["before_state"])
+    db.execute("UPDATE investments SET units=?,price=?,price_date=?,manual_value=?,principal=?,term_days=?,annual_rate=?,start_date=?,maturity_date=?,invested=? WHERE id=?",(before["units"],before["price"],before["price_date"],before["manual_value"],before["principal"],before["term_days"],before["annual_rate"],before["start_date"],before["maturity_date"],before["invested"],op["investment_id"]))
+    if op["movement_id"]: db.execute("DELETE FROM movements WHERE id=?",(op["movement_id"],))
+    if op["valuation_id"]: db.execute("DELETE FROM investment_valuations WHERE id=?",(op["valuation_id"],))
+    db.execute("DELETE FROM investment_ops WHERE id=?",(op_id,))
+    return op
 
 
 if __name__ == "__main__":
     initialize()
+    with connect_auth() as auth: user_ids=[r[0] for r in auth.execute("SELECT id FROM app_users WHERE id>1")]
+    for user_id in user_ids:
+        REQUEST_CONTEXT.user_id=user_id
+        initialize()
+    REQUEST_CONTEXT.user_id=None
     server=ThreadingHTTPServer(("0.0.0.0",int(os.environ.get("PORT","8080"))),Handler)
     print("Mis Finanzas disponible en http://localhost:8080",flush=True)
     server.serve_forever()
