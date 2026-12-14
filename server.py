@@ -15,6 +15,8 @@ import smtplib
 import threading
 import unicodedata
 import zipfile
+import urllib.error
+import urllib.request
 from collections import defaultdict
 from datetime import date
 from datetime import datetime, timedelta
@@ -78,30 +80,48 @@ def session_user(token):
         return dict(row) if row else None
 
 
-def send_recovery_email(email, link):
+def send_transactional_email(email, subject, body):
+    api_key=os.environ.get("RESEND_API_KEY","").strip()
+    sender=os.environ.get("RESEND_FROM","").strip()
+    if api_key:
+        if not sender: raise RuntimeError("Configurá RESEND_FROM con una dirección de un dominio verificado en Resend.")
+        payload=json.dumps({"from":sender,"to":[email],"subject":subject,"text":body}).encode()
+        request=urllib.request.Request("https://api.resend.com/emails",data=payload,headers={"Authorization":f"Bearer {api_key}","Content-Type":"application/json"},method="POST")
+        try:
+            with urllib.request.urlopen(request,timeout=20) as response:
+                if response.status<200 or response.status>=300: raise RuntimeError("El servicio de correo rechazó el envío.")
+            return
+        except urllib.error.HTTPError as exc:
+            detail=exc.read(2048).decode("utf-8","replace")
+            raise RuntimeError(f"Resend rechazó el envío ({exc.code}): {detail}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"No se pudo conectar con la API de Resend por HTTPS: {exc.reason}") from exc
     host=os.environ.get("SMTP_HOST","smtp.gmail.com")
     port=int(os.environ.get("SMTP_PORT","587"))
     username=os.environ.get("SMTP_USER","").strip()
     password=os.environ.get("SMTP_PASSWORD","").strip()
     if not username or not password:
-        raise RuntimeError("Falta configurar SMTP_USER y SMTP_PASSWORD (contraseña de aplicación de Gmail) en Docker.")
+        raise RuntimeError("Configurá RESEND_API_KEY y RESEND_FROM (recomendado para Railway), o SMTP_USER y SMTP_PASSWORD.")
     message=EmailMessage()
-    message["Subject"]="Recuperar contraseña · Finance Tracker"
+    message["Subject"]=subject
     message["From"]=os.environ.get("SMTP_FROM","").strip() or username
     message["To"]=email
-    message.set_content(f"Para restablecer tu contraseña, abrí este enlace. Vence en 30 minutos y solo se puede usar una vez:\n\n{link}\n\nSi no solicitaste el cambio, ignorá este mensaje.")
-    with smtplib.SMTP(host,port,timeout=15) as smtp:
-        smtp.starttls()
-        smtp.login(username,password)
-        smtp.send_message(message)
+    message.set_content(body)
+    try:
+        with smtplib.SMTP(host,port,timeout=15) as smtp:
+            smtp.starttls()
+            smtp.login(username,password)
+            smtp.send_message(message)
+    except OSError as exc:
+        raise RuntimeError("No se pudo conectar con el servidor SMTP. En Railway Free, Trial y Hobby, usá RESEND_API_KEY y RESEND_FROM: esos planes requieren una API de correo por HTTPS.") from exc
+
+
+def send_recovery_email(email, link):
+    send_transactional_email(email,"Recuperar contraseña · Finance Tracker",f"Para restablecer tu contraseña, abrí este enlace. Vence en 30 minutos y solo se puede usar una vez:\n\n{link}\n\nSi no solicitaste el cambio, ignorá este mensaje.")
 
 
 def send_verification_email(email, first_name, code):
-    host=os.environ.get("SMTP_HOST","smtp.gmail.com");port=int(os.environ.get("SMTP_PORT","587"));username=os.environ.get("SMTP_USER","").strip();password=os.environ.get("SMTP_PASSWORD","").strip()
-    if not username or not password:raise RuntimeError("Falta configurar SMTP_USER y SMTP_PASSWORD (contraseña de aplicación de Gmail) en Docker.")
-    message=EmailMessage();message["Subject"]="Código para verificar tu correo · Finance Tracker";message["From"]=os.environ.get("SMTP_FROM","").strip() or username;message["To"]=email
-    message.set_content(f"Hola {first_name},\n\nTu código de verificación de Finance Tracker es: {code}\n\nVence en 10 minutos. Si no creaste esta cuenta, ignorá este mensaje.")
-    with smtplib.SMTP(host,port,timeout=15) as smtp:smtp.starttls();smtp.login(username,password);smtp.send_message(message)
+    send_transactional_email(email,"Código para verificar tu correo · Finance Tracker",f"Hola {first_name},\n\nTu código de verificación de Finance Tracker es: {code}\n\nVence en 10 minutos. Si no creaste esta cuenta, ignorá este mensaje.")
 
 
 def create_session(db, user_id):
@@ -308,7 +328,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error":"Demasiados intentos. Esperá unos minutos y reintentá."},429)
         if path=="/api/auth/register":
             if self.current_user():return self.send_json({"error":"Cerrá sesión antes de crear otro usuario."},409)
-            if os.environ.get("ALLOW_REGISTRATION","false").lower() not in ("1","true","yes","on"):
+            if os.environ.get("ALLOW_REGISTRATION","true").lower() not in ("1","true","yes","on"):
                 with connect_auth() as auth:
                     if auth.execute("SELECT 1 FROM app_users LIMIT 1").fetchone():return self.send_json({"error":"El registro de usuarios está desactivado. Configurá ALLOW_REGISTRATION=true en Docker para habilitarlo."},403)
             first=str(data.get("first_name","")).strip();last=str(data.get("last_name","")).strip();email=str(data.get("email","")).strip().lower();password=str(data.get("password", ""))
