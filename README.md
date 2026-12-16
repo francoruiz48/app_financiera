@@ -47,14 +47,6 @@ Los datos quedan en el volumen `finanzas_data`. El acceso solicita usuario y con
 
 Cada usuario tiene su espacio financiero independiente: movimientos, cuentas, inversiones, presupuestos, metas y nomencladores no se comparten. En el primer inicio se configura la primera cuenta. Para crear otra, usá el enlace del inicio de sesión. La sesión se conserva por 30 días en una cookie `HttpOnly`; cerrar sesión la revoca. El perfil y sus opciones están debajo del avatar con la inicial del usuario, en la barra lateral o en el menú móvil.
 
-Para verificar el correo al registrar un usuario y habilitar la recuperación de contraseña:
-
-1. En Railway, creá una cuenta de Resend y verificá el dominio desde el que vas a enviar.
-2. Creá una API key y agregá las variables `RESEND_API_KEY` y `RESEND_FROM` al servicio. `RESEND_FROM` debe usar una dirección de ese dominio verificado, por ejemplo `Finance Tracker <cuentas@tudominio.com>`.
-3. Redesplegá el servicio. La app usa la API HTTPS de Resend para enviar códigos de verificación y enlaces de recuperación; si `RESEND_API_KEY` no está definida, usa SMTP como alternativa para entornos que lo permitan.
-
-Para usar Gmail por SMTP en Docker local, configurá `SMTP_USER` y una contraseña de aplicación en `SMTP_PASSWORD`. Railway bloquea SMTP saliente en los planes Free, Trial y Hobby; en esos planes usá una API de correo por HTTPS.
-
 Desde el menú del perfil podés generar un QR de acceso de un solo uso, válido durante dos minutos. Si abriste la app como `localhost`, ingresá en el diálogo la IP local de la computadora para que el teléfono alcance el servicio.
 
 El registro de usuarios está habilitado por defecto. Para desactivarlo, configurá ALLOW_REGISTRATION=false en .env o en las variables del servicio y reiniciá la app. Definí BASE_URL con la dirección canónica de la app; al exponerla fuera de tu red local, usá un proxy HTTPS (por ejemplo Caddy) y configurá esa URL con https://. El servicio sigue escuchando en el puerto 8080 para permitir acceso desde el teléfono dentro de tu red privada.

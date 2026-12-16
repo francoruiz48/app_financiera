@@ -11,16 +11,12 @@ import os
 import re
 import secrets
 import sqlite3
-import smtplib
 import threading
 import unicodedata
 import zipfile
-import urllib.error
-import urllib.request
 from collections import defaultdict
 from datetime import date
 from datetime import datetime, timedelta
-from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -78,50 +74,6 @@ def session_user(token):
     with connect_auth() as db:
         row=db.execute("SELECT u.id,u.first_name,u.last_name,u.email FROM app_sessions s JOIN app_users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?",(token_digest(token),datetime.utcnow().isoformat())).fetchone()
         return dict(row) if row else None
-
-
-def send_transactional_email(email, subject, body):
-    api_key=os.environ.get("RESEND_API_KEY","").strip()
-    sender=os.environ.get("RESEND_FROM","").strip()
-    if api_key:
-        if not sender: raise RuntimeError("Configurá RESEND_FROM con una dirección de un dominio verificado en Resend.")
-        payload=json.dumps({"from":sender,"to":[email],"subject":subject,"text":body}).encode()
-        request=urllib.request.Request("https://api.resend.com/emails",data=payload,headers={"Authorization":f"Bearer {api_key}","Content-Type":"application/json"},method="POST")
-        try:
-            with urllib.request.urlopen(request,timeout=20) as response:
-                if response.status<200 or response.status>=300: raise RuntimeError("El servicio de correo rechazó el envío.")
-            return
-        except urllib.error.HTTPError as exc:
-            detail=exc.read(2048).decode("utf-8","replace")
-            raise RuntimeError(f"Resend rechazó el envío ({exc.code}): {detail}") from exc
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"No se pudo conectar con la API de Resend por HTTPS: {exc.reason}") from exc
-    host=os.environ.get("SMTP_HOST","smtp.gmail.com")
-    port=int(os.environ.get("SMTP_PORT","587"))
-    username=os.environ.get("SMTP_USER","").strip()
-    password=os.environ.get("SMTP_PASSWORD","").strip()
-    if not username or not password:
-        raise RuntimeError("Configurá RESEND_API_KEY y RESEND_FROM (recomendado para Railway), o SMTP_USER y SMTP_PASSWORD.")
-    message=EmailMessage()
-    message["Subject"]=subject
-    message["From"]=os.environ.get("SMTP_FROM","").strip() or username
-    message["To"]=email
-    message.set_content(body)
-    try:
-        with smtplib.SMTP(host,port,timeout=15) as smtp:
-            smtp.starttls()
-            smtp.login(username,password)
-            smtp.send_message(message)
-    except OSError as exc:
-        raise RuntimeError("No se pudo conectar con el servidor SMTP. En Railway Free, Trial y Hobby, usá RESEND_API_KEY y RESEND_FROM: esos planes requieren una API de correo por HTTPS.") from exc
-
-
-def send_recovery_email(email, link):
-    send_transactional_email(email,"Recuperar contraseña · Finance Tracker",f"Para restablecer tu contraseña, abrí este enlace. Vence en 30 minutos y solo se puede usar una vez:\n\n{link}\n\nSi no solicitaste el cambio, ignorá este mensaje.")
-
-
-def send_verification_email(email, first_name, code):
-    send_transactional_email(email,"Código para verificar tu correo · Finance Tracker",f"Hola {first_name},\n\nTu código de verificación de Finance Tracker es: {code}\n\nVence en 10 minutos. Si no creaste esta cuenta, ignorá este mensaje.")
 
 
 def create_session(db, user_id):
@@ -324,50 +276,25 @@ class Handler(BaseHTTPRequestHandler):
     def auth_post(self,path,data):
         ip=self.client_address[0]
         rate_key=f"{ip}:{path}:{str(data.get('email','')).strip().lower()}"
-        if path in ("/api/auth/login","/api/auth/register","/api/auth/recovery","/api/auth/verify-email") and auth_rate_limited(rate_key,5 if path.endswith(("register","recovery","verify-email")) else 10):
+        if path in ("/api/auth/login","/api/auth/register","/api/auth/recovery") and auth_rate_limited(rate_key,5 if path.endswith(("register","recovery")) else 10):
             return self.send_json({"error":"Demasiados intentos. Esperá unos minutos y reintentá."},429)
         if path=="/api/auth/register":
             if self.current_user():return self.send_json({"error":"Cerrá sesión antes de crear otro usuario."},409)
             if os.environ.get("ALLOW_REGISTRATION","true").lower() not in ("1","true","yes","on"):
                 with connect_auth() as auth:
-                    if auth.execute("SELECT 1 FROM app_users LIMIT 1").fetchone():return self.send_json({"error":"El registro de usuarios está desactivado. Configurá ALLOW_REGISTRATION=true en Docker para habilitarlo."},403)
-            first=str(data.get("first_name","")).strip();last=str(data.get("last_name","")).strip();email=str(data.get("email","")).strip().lower();password=str(data.get("password", ""))
-            if not first or not last or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email): raise ValueError("Completá nombre, apellido y un correo válido.")
-            if len(password)<8: raise ValueError("La contraseña debe tener al menos 8 caracteres.")
-            salt=secrets.token_hex(16);code_salt=secrets.token_hex(16);code=f"{secrets.randbelow(1000000):06d}";now=datetime.utcnow();expires=(now+timedelta(minutes=10)).isoformat()
+                    if auth.execute("SELECT 1 FROM app_users LIMIT 1").fetchone():return self.send_json({"error":"El registro de usuarios está desactivado."},403)
+            first=str(data.get("first_name","")).strip();last=str(data.get("last_name","")).strip();email=str(data.get("email","")).strip().lower();password=str(data.get("password",""))
+            if not first or not last or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email):raise ValueError("Completá nombre, apellido y un correo válido.")
+            if len(password)<8:raise ValueError("La contraseña debe tener al menos 8 caracteres.")
+            salt=secrets.token_hex(16)
             with connect_auth() as db:
-                if db.execute("SELECT 1 FROM app_users WHERE email=? COLLATE NOCASE",(email,)).fetchone():return self.send_json({"error":"Ya existe un usuario con ese correo."},409)
-                db.execute("INSERT INTO pending_registrations(email,first_name,last_name,password_hash,password_salt,code_hash,code_salt,expires_at,last_sent,attempts) VALUES(?,?,?,?,?,?,?,?,?,0) ON CONFLICT(email) DO UPDATE SET first_name=excluded.first_name,last_name=excluded.last_name,password_hash=excluded.password_hash,password_salt=excluded.password_salt,code_hash=excluded.code_hash,code_salt=excluded.code_salt,expires_at=excluded.expires_at,last_sent=excluded.last_sent,attempts=0",(email,first,last,password_digest(password,salt),salt,token_digest(email+"|"+code+code_salt),code_salt,expires,now.isoformat()))
-            try:send_verification_email(email,first,code)
-            except (RuntimeError,OSError,smtplib.SMTPException) as exc:
-                with connect_auth() as db:db.execute("DELETE FROM pending_registrations WHERE email=?",(email,))
-                return self.send_json({"error":str(exc)},503)
-            return self.send_json({"ok":True,"verification_required":True,"email":email,"message":"Enviamos un código de verificación a tu correo."},200)
-        if path=="/api/auth/verify-email":
-            email=str(data.get("email","")).strip().lower();code=str(data.get("code","")).strip()
-            with connect_auth() as db:
-                pending=db.execute("SELECT * FROM pending_registrations WHERE email=? COLLATE NOCASE",(email,)).fetchone()
-                if not pending:return self.send_json({"error":"No hay un registro pendiente para ese correo. Empezá de nuevo."},404)
-                if pending["expires_at"]<=datetime.utcnow().isoformat() or pending["attempts"]>=5:return self.send_json({"error":"El código venció o superaste los intentos. Pedí uno nuevo."},400)
-                if not re.fullmatch(r"\d{6}",code) or not hmac.compare_digest(token_digest(email+"|"+code+pending["code_salt"]),pending["code_hash"]):
-                    db.execute("UPDATE pending_registrations SET attempts=attempts+1 WHERE email=?",(email,));return self.send_json({"error":"El código no coincide. Revisalo e intentá otra vez."},400)
-                try:cursor=db.execute("INSERT INTO app_users(first_name,last_name,email,password_hash,password_salt,verified) VALUES(?,?,?,?,?,1)",(pending["first_name"],pending["last_name"],email,pending["password_hash"],pending["password_salt"]))
+                try:cursor=db.execute("INSERT INTO app_users(first_name,last_name,email,password_hash,password_salt,verified) VALUES(?,?,?,?,?,1)",(first,last,email,password_digest(password,salt),salt))
                 except sqlite3.IntegrityError:return self.send_json({"error":"Ya existe un usuario con ese correo."},409)
-                user_id=cursor.lastrowid;token=create_session(db,user_id);db.execute("DELETE FROM pending_registrations WHERE email=?",(email,))
+                user_id=cursor.lastrowid;token=create_session(db,user_id);db.execute("DELETE FROM pending_registrations WHERE email=? COLLATE NOCASE",(email,))
             REQUEST_CONTEXT.user_id=user_id
             if user_id>1:initialize()
             self.session_cookie(token)
-            return self.send_json({"ok":True,"user":{"id":user_id,"first_name":pending["first_name"],"last_name":pending["last_name"],"email":email}},201)
-        if path=="/api/auth/resend-code":
-            email=str(data.get("email","")).strip().lower();code=f"{secrets.randbelow(1000000):06d}";code_salt=secrets.token_hex(16);now=datetime.utcnow();expires=(now+timedelta(minutes=10)).isoformat()
-            with connect_auth() as db:
-                pending=db.execute("SELECT first_name,last_sent FROM pending_registrations WHERE email=? COLLATE NOCASE",(email,)).fetchone()
-                if not pending:return self.send_json({"error":"No encontramos un registro pendiente para ese correo."},404)
-                if (now-datetime.fromisoformat(pending["last_sent"])).total_seconds()<60:return self.send_json({"error":"Esperá un minuto antes de pedir otro código."},429)
-                db.execute("UPDATE pending_registrations SET code_hash=?,code_salt=?,expires_at=?,last_sent=?,attempts=0 WHERE email=?",(token_digest(email+"|"+code+code_salt),code_salt,expires,now.isoformat(),email))
-            try:send_verification_email(email,pending["first_name"],code)
-            except (RuntimeError,OSError,smtplib.SMTPException) as exc:return self.send_json({"error":str(exc)},503)
-            return self.send_json({"ok":True,"message":"Enviamos un nuevo código."})
+            return self.send_json({"ok":True,"user":{"id":user_id,"first_name":first,"last_name":last,"email":email}},201)
         if path=="/api/auth/login":
             email=str(data.get("email","")).strip().lower();password=str(data.get("password", ""))
             with connect_auth() as db:
@@ -396,23 +323,14 @@ class Handler(BaseHTTPRequestHandler):
             self.session_cookie("",0)
             return self.send_json({"ok":True},200)
         if path=="/api/auth/recovery":
-            email=str(data.get("email","")).strip().lower()
-            with connect_auth() as db:
-                user=db.execute("SELECT id,email FROM app_users WHERE email=? COLLATE NOCASE",(email,)).fetchone()
-                if user:
-                    token=secrets.token_urlsafe(32);expires=(datetime.utcnow()+timedelta(minutes=30)).isoformat()
-                    db.execute("INSERT INTO password_resets(token_hash,user_id,expires_at) VALUES(?,?,?)",(token_digest(token),user["id"],expires))
-                    base=os.environ.get("BASE_URL","http://localhost:8080").rstrip("/")
-                    try:send_recovery_email(user["email"],f"{base}/?reset={token}")
-                    except (RuntimeError,OSError,smtplib.SMTPException) as exc:return self.send_json({"error":str(exc)},503)
-            return self.send_json({"ok":True,"message":"Si el correo corresponde a la cuenta, enviamos un enlace para restablecer la contraseña."})
-        if path=="/api/auth/reset":
-            token=str(data.get("token", ""));password=str(data.get("password", ""))
+            email=str(data.get("email","")).strip().lower();password=str(data.get("password",""))
+            if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email):raise ValueError("Ingresá un correo válido.")
             if len(password)<8:raise ValueError("La contraseña debe tener al menos 8 caracteres.")
             with connect_auth() as db:
-                row=db.execute("SELECT user_id FROM password_resets WHERE token_hash=? AND expires_at>? AND used=0",(token_digest(token),datetime.utcnow().isoformat())).fetchone()
-                if not row:return self.send_json({"error":"El enlace venció o ya fue utilizado. Pedí uno nuevo."},400)
-                salt=secrets.token_hex(16);db.execute("UPDATE app_users SET password_hash=?,password_salt=? WHERE id=?",(password_digest(password,salt),salt,row["user_id"]));db.execute("UPDATE password_resets SET used=1 WHERE token_hash=?",(token_digest(token),));db.execute("DELETE FROM app_sessions WHERE user_id=?",(row["user_id"],))
+                user=db.execute("SELECT id FROM app_users WHERE email=? COLLATE NOCASE",(email,)).fetchone()
+                if not user:return self.send_json({"error":"No encontramos una cuenta con ese correo."},404)
+                salt=secrets.token_hex(16);db.execute("UPDATE app_users SET password_hash=?,password_salt=? WHERE id=?",(password_digest(password,salt),salt,user["id"]))
+                db.execute("DELETE FROM app_sessions WHERE user_id=?",(user["id"],));db.execute("DELETE FROM password_resets WHERE user_id=?",(user["id"],))
             return self.send_json({"ok":True,"message":"Contraseña actualizada. Ya podés iniciar sesión."})
         if path=="/api/auth/qr":
             if not self.require_login():return
