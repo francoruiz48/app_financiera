@@ -540,6 +540,11 @@ class Handler(BaseHTTPRequestHandler):
                 elif path[1]=="investments":
                     investment_id=int(path[2])
                     if not db.execute("SELECT 1 FROM investments WHERE id=?",(investment_id,)).fetchone(): return self.send_json({"error":"No se encontró la inversión."},404)
+                    # Investment cash movements are part of the instrument lifecycle.
+                    # Removing them restores the cash account balance because balances
+                    # are derived from the movement ledger.
+                    db.execute("DELETE FROM movements WHERE investment_id=?",(investment_id,))
+                    db.execute("DELETE FROM movements WHERE id IN (SELECT movement_id FROM investment_ops WHERE investment_id=? AND movement_id IS NOT NULL)",(investment_id,))
                     db.execute("DELETE FROM investment_ops WHERE investment_id=?",(investment_id,))
                     db.execute("DELETE FROM investment_valuations WHERE investment_id=?",(investment_id,))
                     db.execute("DELETE FROM investments WHERE id=?",(investment_id,))
@@ -1422,16 +1427,36 @@ def create_investment(db,data):
     units=number(data.get("units",0),"unidades",allow_zero=True) if investment_uses_units(kind) else 0
     price=number(data.get("price",0),"precio",allow_zero=True) if investment_uses_units(kind) else 0
     value=round(units*price,2) if investment_uses_units(kind) else number(data.get("value",0),"monto actual",allow_zero=True)
-    principal=number(data.get("principal",value),"monto invertido",allow_zero=True) if "plazo" in normalize_text(kind) else value
+    fixed="plazo" in normalize_text(kind)
+    principal=number(data.get("principal",0),"monto invertido",allow_zero=True) if fixed else value
     days=int(number(data.get("term_days",0),"cantidad de días",allow_zero=True)) if "plazo" in normalize_text(kind) else 0
     rate=number(data.get("annual_rate",0),"tasa anual",allow_zero=True)
     start=str(data.get("start_date") or valuation_date); maturity=str(data.get("maturity_date") or "")
     if start: date.fromisoformat(start)
     if maturity: date.fromisoformat(maturity)
     if days and not maturity: maturity=(date.fromisoformat(start)+timedelta(days=days)).isoformat()
-    db.execute("INSERT INTO investments(name,kind,ticker,broker,currency,units,price,price_date,manual_value,principal,term_days,annual_rate,start_date,maturity_date,invested) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(name,kind,data.get("ticker","") if investment_uses_units(kind) else "",data.get("broker",""),currency,units,price,valuation_date,value,principal,days,rate,start,maturity,principal))
+    contribution=principal if fixed else value
+    if contribution>0:
+        try: account_id=int(data.get("account_id",0))
+        except (TypeError,ValueError): account_id=0
+        account=db.execute("SELECT id,currency FROM accounts WHERE id=?",(account_id,)).fetchone()
+        if not account: raise ValueError("Elegí la cuenta de origen para registrar el monto invertido.")
+        if account["currency"]!=currency: raise ValueError("La cuenta de origen debe usar la misma moneda que la inversión.")
+        if investment_uses_units(kind) and price<=0: raise ValueError("Indicá un precio por unidad mayor que cero para registrar la inversión.")
+    # Start with no cash-backed value. The initial investment is recorded through
+    # the same ledger operation as any later deposit, avoiding a duplicated balance.
+    db.execute("INSERT INTO investments(name,kind,ticker,broker,currency,units,price,price_date,manual_value,principal,term_days,annual_rate,start_date,maturity_date,invested) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(name,kind,data.get("ticker","") if investment_uses_units(kind) else "",data.get("broker",""),currency,0,price,valuation_date,0,principal,days,rate,start,maturity,0))
     inv_id=db.execute("SELECT last_insert_rowid()").fetchone()[0]
-    db.execute("INSERT INTO investment_valuations(investment_id,date,value,units,price,note) VALUES(?,?,?,?,?,?)",(inv_id,valuation_date,value,units,price,"Valuación inicial"))
+    if contribution>0:
+        create_movement(db,{"date":valuation_date,"type":"Invertir","account_id":account_id,"currency":currency,"category":"Inversiones","description":f"Inversión inicial: {name}","amount":contribution,"investment_id":inv_id})
+        if fixed and value!=contribution:
+            db.execute("UPDATE investments SET manual_value=? WHERE id=?",(value,inv_id))
+            db.execute("INSERT INTO investment_valuations(investment_id,date,value,units,price,note) VALUES(?,?,?,?,?,?)",(inv_id,valuation_date,value,0,0,"Valuación inicial"))
+    else:
+        # Zero initial capital is allowed and does not require a cash account.
+        if not investment_uses_units(kind) and value:
+            db.execute("UPDATE investments SET manual_value=? WHERE id=?",(value,inv_id))
+        db.execute("INSERT INTO investment_valuations(investment_id,date,value,units,price,note) VALUES(?,?,?,?,?,?)",(inv_id,valuation_date,value,0,price,"Valuación inicial"))
 
 
 def update_investment_valuation(db,investment_id,data):
