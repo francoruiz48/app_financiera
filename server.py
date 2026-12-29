@@ -95,7 +95,7 @@ def initialize():
         CREATE TABLE IF NOT EXISTS accounts(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, institution TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'Cuenta', currency TEXT NOT NULL DEFAULT 'ARS', opening REAL NOT NULL DEFAULT 0, include_net_worth INTEGER NOT NULL DEFAULT 1, financial_role TEXT NOT NULL DEFAULT 'General');
         CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY, date TEXT NOT NULL, type TEXT NOT NULL, account_id INTEGER NOT NULL REFERENCES accounts(id), currency TEXT NOT NULL, category TEXT NOT NULL, description TEXT NOT NULL, amount REAL NOT NULL CHECK(amount>0), related_id TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', investment_id INTEGER REFERENCES investments(id));
         CREATE TABLE IF NOT EXISTS budgets(id INTEGER PRIMARY KEY, month TEXT NOT NULL, category TEXT NOT NULL, amount REAL NOT NULL CHECK(amount>=0), UNIQUE(month,category));
-        CREATE TABLE IF NOT EXISTS budget_items(id INTEGER PRIMARY KEY, month TEXT NOT NULL, flow TEXT NOT NULL DEFAULT 'Gasto', category TEXT NOT NULL, reference TEXT NOT NULL DEFAULT '', amount REAL NOT NULL CHECK(amount>=0), UNIQUE(month,flow,category,reference));
+        CREATE TABLE IF NOT EXISTS budget_items(id INTEGER PRIMARY KEY, month TEXT NOT NULL, flow TEXT NOT NULL DEFAULT 'Gasto', category TEXT NOT NULL, reference TEXT NOT NULL DEFAULT '', amount REAL NOT NULL CHECK(amount>=0), currency TEXT NOT NULL DEFAULT 'ARS', UNIQUE(month,flow,category,reference,currency));
         CREATE TABLE IF NOT EXISTS savings_plans(id INTEGER PRIMARY KEY, month TEXT NOT NULL UNIQUE, amount REAL NOT NULL CHECK(amount>=0), currency TEXT NOT NULL DEFAULT 'ARS');
         CREATE TABLE IF NOT EXISTS goals(id INTEGER PRIMARY KEY, name TEXT NOT NULL, target REAL NOT NULL CHECK(target>0), currency TEXT NOT NULL DEFAULT 'ARS', due_date TEXT NOT NULL DEFAULT '', saved REAL NOT NULL DEFAULT 0 CHECK(saved>=0));
         CREATE TABLE IF NOT EXISTS goal_sources(goal_id INTEGER NOT NULL REFERENCES goals(id) ON DELETE CASCADE, source_type TEXT NOT NULL CHECK(source_type IN ('account','investment')), source_id INTEGER NOT NULL, PRIMARY KEY(goal_id,source_type,source_id));
@@ -131,6 +131,12 @@ def initialize():
             db.execute("ALTER TABLE budget_items RENAME TO budget_items_legacy")
             db.execute("CREATE TABLE budget_items(id INTEGER PRIMARY KEY, month TEXT NOT NULL, flow TEXT NOT NULL DEFAULT 'Gasto', category TEXT NOT NULL, reference TEXT NOT NULL DEFAULT '', amount REAL NOT NULL CHECK(amount>=0), UNIQUE(month,flow,category,reference))")
             db.execute("INSERT INTO budget_items(id,month,flow,category,reference,amount) SELECT id,month,'Gasto',category,reference,amount FROM budget_items_legacy")
+            db.execute("DROP TABLE budget_items_legacy")
+        budget_columns={row[1] for row in db.execute("PRAGMA table_info(budget_items)")}
+        if "currency" not in budget_columns:
+            db.execute("ALTER TABLE budget_items RENAME TO budget_items_legacy")
+            db.execute("CREATE TABLE budget_items(id INTEGER PRIMARY KEY, month TEXT NOT NULL, flow TEXT NOT NULL DEFAULT 'Gasto', category TEXT NOT NULL, reference TEXT NOT NULL DEFAULT '', amount REAL NOT NULL CHECK(amount>=0), currency TEXT NOT NULL DEFAULT 'ARS', UNIQUE(month,flow,category,reference,currency))")
+            db.execute("INSERT INTO budget_items(id,month,flow,category,reference,amount,currency) SELECT id,month,flow,category,reference,amount,'ARS' FROM budget_items_legacy")
             db.execute("DROP TABLE budget_items_legacy")
         if migrate_old_budgets: db.execute("INSERT OR IGNORE INTO budget_items(month,flow,category,reference,amount) SELECT month,'Gasto',category,'',amount FROM budgets")
         db.execute("UPDATE investments SET invested=CASE WHEN principal>0 THEN principal ELSE ROUND(units*price,2) END WHERE invested=0")
@@ -200,16 +206,16 @@ def bootstrap(period=None):
         budget_history=rows(db,"SELECT * FROM budget_items ORDER BY month,category,reference")
         actual=defaultdict(float);refs=defaultdict(set)
         for b in budget_history:
-            if b["reference"]: refs[(b["month"],b["flow"],b["category"])].add(b["reference"].strip().casefold())
+            if b["reference"]: refs[(b["month"],b["flow"],b["category"],b["currency"])].add(b["reference"].strip().casefold())
         for m in movements:
             flow="Gasto" if m["type"] in ("Egreso","Reintegro") else "Ingreso" if m["type"] in ("Ingreso","Rendimiento") else ""
-            if not flow or m["currency"]!="ARS": continue
-            key=(m["date"][:7],flow,m["category"]); value=-m["amount"] if m["type"]=="Reintegro" else m["amount"]
+            if not flow: continue
+            key=(m["date"][:7],flow,m["category"],m["currency"]); value=-m["amount"] if m["type"]=="Reintegro" else m["amount"]
             ref=m["description"].strip().casefold()
             if ref in refs[key]: actual[key+(ref,)]+=value
             else: actual[key+('',)]+=value
-        for budget in budget_history: budget["spent"]=round(actual[(budget["month"],budget["flow"],budget["category"],budget["reference"].strip().casefold())],2)
-        for budget in budgets: budget["spent"]=round(actual[(month,budget["flow"],budget["category"],budget["reference"].strip().casefold())],2)
+        for budget in budget_history: budget["spent"]=round(actual[(budget["month"],budget["flow"],budget["category"],budget["currency"],budget["reference"].strip().casefold())],2)
+        for budget in budgets: budget["spent"]=round(actual[(month,budget["flow"],budget["category"],budget["currency"],budget["reference"].strip().casefold())],2)
         goals = rows(db, "SELECT * FROM goals ORDER BY id DESC")
         for goal in goals:
             sources=rows(db,"SELECT source_type,source_id FROM goal_sources WHERE goal_id=? ORDER BY source_type,source_id",(goal["id"],))
@@ -455,9 +461,9 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError: raise ValueError("El mes de origen no es válido.")
                 next_first=(first.replace(day=28)+timedelta(days=4)).replace(day=1);next_month=next_first.strftime("%Y-%m")
                 with connect() as db:
-                    source_budgets=rows(db,"SELECT flow,category,reference,amount FROM budget_items WHERE month=?",(source,));budget_copied=0
+                    source_budgets=rows(db,"SELECT flow,category,reference,amount,currency FROM budget_items WHERE month=?",(source,));budget_copied=0
                     for budget in source_budgets:
-                        budget_copied+=db.execute("INSERT OR IGNORE INTO budget_items(month,flow,category,reference,amount) VALUES(?,?,?,?,?)",(next_month,budget["flow"],budget["category"],budget["reference"],budget["amount"])).rowcount
+                        budget_copied+=db.execute("INSERT OR IGNORE INTO budget_items(month,flow,category,reference,amount,currency) VALUES(?,?,?,?,?,?)",(next_month,budget["flow"],budget["category"],budget["reference"],budget["amount"],budget["currency"])).rowcount
                     source_saving=db.execute("SELECT amount,currency FROM savings_plans WHERE month=?",(source,)).fetchone();saving_copied=0
                     if source_saving:saving_copied=db.execute("INSERT OR IGNORE INTO savings_plans(month,amount,currency) VALUES(?,?,?)",(next_month,source_saving["amount"],source_saving["currency"])).rowcount
                 copied=budget_copied+saving_copied
@@ -487,7 +493,7 @@ class Handler(BaseHTTPRequestHandler):
                     category=required(data,"category"); month=required(data,"month")[:7]
                     ensure_catalog(db,"categories",category)
                     flow=budget_flow(data.get("flow","Gasto"))
-                    db.execute("INSERT INTO budget_items(month,flow,category,reference,amount) VALUES(?,?,?,?,?) ON CONFLICT(month,flow,category,reference) DO UPDATE SET amount=excluded.amount", (month,flow,category,str(data.get("reference","")).strip(),number(data.get("amount"),"presupuesto",allow_zero=True)))
+                    currency=data.get("currency","ARS");ensure_catalog(db,"currencies",currency);db.execute("INSERT INTO budget_items(month,flow,category,reference,amount,currency) VALUES(?,?,?,?,?,?) ON CONFLICT(month,flow,category,reference,currency) DO UPDATE SET amount=excluded.amount", (month,flow,category,str(data.get("reference","")).strip(),number(data.get("amount"),"presupuesto",allow_zero=True),currency))
                 elif path == "/api/goals":
                     ensure_catalog(db,"currencies",data.get("currency","ARS"))
                     cur=db.execute("INSERT INTO goals(name,target,currency,due_date,saved) VALUES(?,?,?,?,?)", (required(data,"name"), number(data.get("target"),"meta"), data.get("currency","ARS"), validate_optional_date(data.get("due_date",""),"vencimiento"), number(data.get("saved",0),"ahorro asignado",allow_zero=True)))
@@ -641,7 +647,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 data=self.body();month=required(data,"month")[:7];category=required(data,"category")
                 with connect() as db:
-                    ensure_catalog(db,"categories",category);flow=budget_flow(data.get("flow","Gasto"));cur=db.execute("UPDATE budget_items SET month=?,flow=?,category=?,reference=?,amount=? WHERE id=?",(month,flow,category,str(data.get("reference","")).strip(),number(data.get("amount"),"presupuesto",allow_zero=True),int(path[2])))
+                    currency=data.get("currency","ARS");ensure_catalog(db,"currencies",currency);ensure_catalog(db,"categories",category);flow=budget_flow(data.get("flow","Gasto"));cur=db.execute("UPDATE budget_items SET month=?,flow=?,category=?,reference=?,amount=?,currency=? WHERE id=?",(month,flow,category,str(data.get("reference","")).strip(),number(data.get("amount"),"presupuesto",allow_zero=True),currency,int(path[2])))
                     if not cur.rowcount:return self.send_json({"error":"No se encontró el presupuesto."},404)
                 return self.send_json(bootstrap())
             except (ValueError,sqlite3.IntegrityError) as exc:return self.send_json({"error":str(exc)},400)
@@ -704,9 +710,9 @@ class Handler(BaseHTTPRequestHandler):
                 if kind=="references":
                     target=duplicate["name"] if duplicate else name
                     db.execute("UPDATE movements SET description=? WHERE description=?",(target,old))
-                    old_items=rows(db,"SELECT id,month,flow,category,amount FROM budget_items WHERE reference=?",(old,))
+                    old_items=rows(db,"SELECT id,month,flow,category,amount,currency FROM budget_items WHERE reference=?",(old,))
                     for line in old_items:
-                        existing=db.execute("SELECT id,amount FROM budget_items WHERE month=? AND flow=? AND category=? AND reference=? AND id<>?",(line["month"],line["flow"],line["category"],target,line["id"])).fetchone()
+                        existing=db.execute("SELECT id,amount FROM budget_items WHERE month=? AND flow=? AND category=? AND currency=? AND reference=? AND id<>?",(line["month"],line["flow"],line["category"],line["currency"],target,line["id"])).fetchone()
                         if existing:
                             db.execute("UPDATE budget_items SET amount=amount+? WHERE id=?",(line["amount"],existing["id"]))
                             db.execute("DELETE FROM budget_items WHERE id=?",(line["id"],))
@@ -714,7 +720,7 @@ class Handler(BaseHTTPRequestHandler):
                     if duplicate: db.execute("DELETE FROM catalog_items WHERE id=?",(item_id,))
                     else: db.execute("UPDATE catalog_items SET name=? WHERE id=?",(name,item_id))
                 elif kind=="currencies":
-                    for table in ("accounts","movements","investments","goals"):
+                    for table in ("accounts","movements","investments","goals","budget_items","savings_plans"):
                         db.execute(f"UPDATE {table} SET currency=? WHERE currency=?",(name,old))
                 elif kind=="categories":
                     db.execute("UPDATE movements SET category=? WHERE category=?",(name,old))
@@ -736,9 +742,9 @@ class Handler(BaseHTTPRequestHandler):
             name=item["name"]
             if kind=="references":
                 # La referencia es un catálogo de sugerencias: eliminarla no modifica el historial.
-                old_items=rows(db,"SELECT id,month,flow,category,amount FROM budget_items WHERE reference=?",(name,))
+                old_items=rows(db,"SELECT id,month,flow,category,amount,currency FROM budget_items WHERE reference=?",(name,))
                 for line in old_items:
-                    existing=db.execute("SELECT id FROM budget_items WHERE month=? AND flow=? AND category=? AND reference='' AND id<>?",(line["month"],line["flow"],line["category"],line["id"])).fetchone()
+                    existing=db.execute("SELECT id FROM budget_items WHERE month=? AND flow=? AND category=? AND currency=? AND reference='' AND id<>?",(line["month"],line["flow"],line["category"],line["currency"],line["id"])).fetchone()
                     if existing:
                         db.execute("UPDATE budget_items SET amount=amount+? WHERE id=?",(line["amount"],existing["id"]))
                         db.execute("DELETE FROM budget_items WHERE id=?",(line["id"],))
@@ -746,7 +752,7 @@ class Handler(BaseHTTPRequestHandler):
                 db.execute("DELETE FROM catalog_items WHERE id=?",(item_id,))
                 self.send_json({"deleted":True});return
             if kind=="currencies":
-                in_use=db.execute("SELECT EXISTS(SELECT 1 FROM accounts WHERE currency=?) OR EXISTS(SELECT 1 FROM movements WHERE currency=?) OR EXISTS(SELECT 1 FROM investments WHERE currency=?) OR EXISTS(SELECT 1 FROM goals WHERE currency=?)",(name,name,name,name)).fetchone()[0]
+                in_use=db.execute("SELECT EXISTS(SELECT 1 FROM accounts WHERE currency=?) OR EXISTS(SELECT 1 FROM movements WHERE currency=?) OR EXISTS(SELECT 1 FROM investments WHERE currency=?) OR EXISTS(SELECT 1 FROM goals WHERE currency=?) OR EXISTS(SELECT 1 FROM budget_items WHERE currency=?) OR EXISTS(SELECT 1 FROM savings_plans WHERE currency=?)",(name,name,name,name,name,name)).fetchone()[0]
             elif kind=="categories":
                 in_use=db.execute("SELECT EXISTS(SELECT 1 FROM movements WHERE category=?) OR EXISTS(SELECT 1 FROM budgets WHERE category=?) OR EXISTS(SELECT 1 FROM budget_items WHERE category=?)",(name,name,name)).fetchone()[0]
             elif kind=="account_types":
@@ -1120,7 +1126,7 @@ def export_workbook():
         sheets={
             "Movimientos":[["ID","Fecha","Tipo","Cuenta","Moneda","Categoría","Referencia","Monto","ID relacionado","Notas","Instrumento"]]+[[m["id"],m["date"],m["type"],m["account"],m["currency"],m["category"],m["description"],m["amount"],m["related_id"],m["notes"],m["investment"] or ""] for m in rows(db,"SELECT m.*,a.name account,i.name investment FROM movements m JOIN accounts a ON a.id=m.account_id LEFT JOIN investments i ON i.id=m.investment_id ORDER BY m.date,m.id")],
             "Cuentas":[["ID","Nombre","Institución","Tipo","Moneda","Saldo inicial","Incluir en patrimonio","Uso financiero"]]+[[a["id"],a["name"],a["institution"],a["kind"],a["currency"],a["opening"],a["include_net_worth"],a["financial_role"]] for a in rows(db,"SELECT * FROM accounts ORDER BY id")],
-            "Presupuestos":[["ID","Mes","Flujo","Categoría","Referencia","Presupuesto"]]+[[b["id"],b["month"],b["flow"],b["category"],b["reference"],b["amount"]] for b in rows(db,"SELECT * FROM budget_items ORDER BY month,flow,category,reference")],
+            "Presupuestos":[["ID","Mes","Flujo","Categoría","Referencia","Presupuesto","Moneda"]]+[[b["id"],b["month"],b["flow"],b["category"],b["reference"],b["amount"],b["currency"]] for b in rows(db,"SELECT * FROM budget_items ORDER BY month,flow,category,reference")],
             "Planes de ahorro":[["ID","Mes","Monto","Moneda"]]+[[p["id"],p["month"],p["amount"],p["currency"]] for p in rows(db,"SELECT * FROM savings_plans ORDER BY month")],
             "Objetivos":[["ID","Objetivo","Meta","Moneda","Fecha objetivo","Ahorro asignado"]]+[[g["id"],g["name"],g["target"],g["currency"],g["due_date"],g["saved"]] for g in rows(db,"SELECT * FROM goals ORDER BY id")],
             "Inversiones":[["ID","Instrumento","Tipo","Ticker","Broker","Moneda","Unidades","Precio","Fecha valuación","Valor manual","Capital","Días","Tasa anual","Fecha inicio","Vencimiento","Invertido"]]+[[i["id"],i["name"],i["kind"],i["ticker"],i["broker"],i["currency"],i["units"],i["price"],i["price_date"],i["manual_value"],i["principal"],i["term_days"],i["annual_rate"],i["start_date"],i["maturity_date"],i["invested"]] for i in rows(db,"SELECT * FROM investments ORDER BY id")],
