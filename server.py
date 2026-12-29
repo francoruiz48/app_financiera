@@ -428,6 +428,14 @@ class Handler(BaseHTTPRequestHandler):
                 raw=decode_upload(data)
                 sheets=read_workbook(raw,data.get("filename","archivo.xlsx"))
                 if path=="/api/import/inspect": return self.send_json(inspect_workbook(sheets))
+                if data.get("entity") and data["entity"]!="Movimientos":
+                    if path in ("/api/import/preview","/api/import/commit","/api/import/rejected.xlsx"):
+                        result=import_entity_sheet(sheets,data,commit=path=="/api/import/commit")
+                        if path=="/api/import/rejected.xlsx":
+                            payload=export_rejected_rows(sheets,data.get("sheet"),data.get("mapping",{}),result["errors"])
+                            self.send_response(200);self.send_header("Content-Type","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");self.send_header("Content-Disposition","attachment; filename=filas_no_importadas.xlsx");self.send_header("Content-Length",str(len(payload)));self.end_headers();self.wfile.write(payload);return
+                        if path=="/api/import/commit": result["data"]=bootstrap()
+                        return self.send_json(result,201 if path=="/api/import/commit" else 200)
                 if path=="/api/import/dictionaries": return self.send_json(inspect_import_catalogs(sheets,data.get("sheet"),data.get("mapping",{})))
                 normalized,errors,meta=validate_import(sheets,data.get("sheet"),data.get("mapping",{}),data.get("catalog_mapping",{}),data.get("create_catalogs",{}))
                 if path=="/api/import/rejected.xlsx":
@@ -441,7 +449,7 @@ class Handler(BaseHTTPRequestHandler):
                 rejected={e["row"] for e in errors}
                 valid=sum(1 for rec in normalized if rec["_row"] not in rejected)
                 if not valid: return self.send_json({"error":"No hay filas válidas para importar.","errors":errors},400)
-                count=commit_import(normalized,data.get("create_catalogs",{}),rejected)
+                count=commit_import(normalized,data.get("create_catalogs",{}),rejected,bool(data.get("investment_snapshot")))
                 return self.send_json({"imported":count,"data":bootstrap()},201)
             if path=="/api/movements/bulk-delete":
                 count=self.bulk_delete(data.get("ids",[]))
@@ -831,6 +839,7 @@ FIELD_ALIASES={
     "source_id":{"id","id movimiento","movement id","id del movimiento"},
     "related_id":{"id relacionado","movimiento relacionado","related id","id de movimiento relacionado"},
     "notes":{"notas","notes","observaciones"},
+    "investment":{"instrumento","inversion","investment","instrumento de inversion"},
 }
 FIELD_LABELS={"date":"Fecha","type":"Tipo","account":"Cuenta","currency":"Moneda","category":"Categoría","description":"Descripción / referencia","amount":"Monto","related_id":"Movimiento relacionado","investment":"Instrumento de inversión","notes":"Notas"}
 
@@ -842,13 +851,14 @@ def normalize_text(value):
 
 def detect_header(sheet):
     best=None
+    entity_labels={normalize_text(label) for _,_,_,fields in ENTITY_IMPORTS.values() for _,label,_ in fields}
     for pos,row in enumerate(sheet["rows"][:15]):
         cells=row["cells"]; found={}
         for i,value in enumerate(cells):
             key=normalize_text(value)
             for field,aliases in FIELD_ALIASES.items():
                 if key in aliases: found[field]=i
-        score=len(found)
+        score=len(found)+sum(1 for value in cells if normalize_text(value) in entity_labels)
         if best is None or score>best[0]: best=(score,pos,found)
     score,pos,found=best or (0,0,{})
     headers=sheet["rows"][pos]["cells"] if sheet["rows"] else []
@@ -858,7 +868,11 @@ def detect_header(sheet):
 
 
 def inspect_workbook(sheets):
-    return {"sheets":[detect_header(sheet) for sheet in sheets]}
+    inspected=[detect_header(sheet) for sheet in sheets]
+    names={normalize_text(name):name for name in ("Movimientos",*ENTITY_IMPORTS)}
+    for sheet in inspected: sheet["entity"]=names.get(normalize_text(sheet["name"]))
+    entities={name:[{"key":key,"label":label,"required":typ.endswith("!")} for key,label,typ in spec[3]] for name,spec in ENTITY_IMPORTS.items()}
+    return {"sheets":inspected,"entities":entities}
 
 
 def excel_date(value):
@@ -1086,7 +1100,7 @@ def export_rejected_rows(sheets,sheet_name,mapping,errors):
     return make_xlsx({"Filas no importadas":[["Fila original",*headers],*rejected]})
 
 
-def commit_import(parsed,create_catalogs=None,skip_rows=None):
+def commit_import(parsed,create_catalogs=None,skip_rows=None,investment_snapshot=False):
     create_catalogs=create_catalogs or {}
     skip_rows=set(skip_rows or ())
     ids={}; transfer_pairs={}; imported=0
@@ -1115,11 +1129,119 @@ def commit_import(parsed,create_catalogs=None,skip_rows=None):
             related=""
             if target:
                 related=str(target["existing"]) if "existing" in target else str(ids[target["row"]])
-            create_movement(db,rec,related=related)
+            if investment_snapshot and rec.get("investment_id"):
+                db.execute("INSERT INTO movements(date,type,account_id,currency,category,description,amount,related_id,notes,investment_id) VALUES(?,?,?,?,?,?,?,?,?,?)",(rec["date"],rec["type"],rec["account_id"],rec["currency"],rec["category"],rec["description"],rec["amount"],related,rec["notes"],rec["investment_id"]))
+            else:
+                create_movement(db,rec,related=related)
             ids[index]=db.execute("SELECT last_insert_rowid()").fetchone()[0]
             imported+=1
     return imported
 
+
+ENTITY_IMPORTS = {
+    "Monedas": ("catalog_items", "currencies", ["name"], [("name","Nombre","text!")]),
+    "Categorías": ("catalog_items", "categories", ["name"], [("name","Nombre","text!")]),
+    "Referencias": ("catalog_items", "references", ["name"], [("name","Nombre","text!")]),
+    "Tipos de cuenta": ("catalog_items", "account_types", ["name"], [("name","Nombre","text!")]),
+    "Tipos de inversión": ("catalog_items", "investment_types", ["name"], [("name","Nombre","text!")]),
+    "Cuentas": ("accounts", None, ["name"], [("name","Nombre","text!"),("institution","Institución","text"),("kind","Tipo","text"),("currency","Moneda","currency!"),("opening","Saldo inicial","signed"),("include_net_worth","Incluir en patrimonio","bool"),("financial_role","Uso financiero","text")]),
+    "Presupuestos": ("budget_items", None, ["month","flow","category","reference","currency"], [("month","Mes","month!"),("flow","Flujo","text!"),("category","Categoría","text!"),("reference","Referencia","text"),("amount","Presupuesto","nonneg!"),("currency","Moneda","currency!")]),
+    "Planes de ahorro": ("savings_plans", None, ["month"], [("month","Mes","month!"),("amount","Monto","nonneg!"),("currency","Moneda","currency!")]),
+    "Objetivos": ("goals", None, ["name"], [("name","Objetivo","text!"),("target","Meta","positive!"),("currency","Moneda","currency!"),("due_date","Fecha objetivo","date"),("saved","Ahorro asignado","nonneg")]),
+    "Fuentes de objetivos": ("goal_sources", None, ["goal_id","source_type","source_id"], [("goal_id","Objetivo","goal!"),("source_type","Tipo","text!"),("source_id","Fuente","source!")]),
+    "Inversiones": ("investments", None, ["name","currency"], [("name","Instrumento","text!"),("kind","Tipo","text!"),("ticker","Ticker","text"),("broker","Broker","text"),("currency","Moneda","currency!"),("units","Unidades","nonneg"),("price","Precio","nonneg"),("price_date","Fecha valuación","date"),("manual_value","Valor manual","nonneg"),("principal","Capital","nonneg"),("term_days","Días","integer"),("annual_rate","Tasa anual","nonneg"),("start_date","Fecha inicio","date"),("maturity_date","Vencimiento","date"),("invested","Invertido","nonneg")]),
+    "Valuaciones inversión": ("investment_valuations", None, ["investment_id","date","value","units","price","note"], [("investment_id","Instrumento","investment!"),("date","Fecha","date!"),("value","Valor","nonneg!"),("units","Unidades","nonneg"),("price","Precio","nonneg"),("note","Nota","text")]),
+    "Operaciones inversión": ("investment_ops", None, ["investment_id","date","operation","amount","account_id"], [("investment_id","Instrumento","investment!"),("date","Fecha","date!"),("operation","Operación","text!"),("units","Unidades","nonneg"),("price","Precio","nonneg"),("amount","Importe","positive!"),("fee","Comisión","nonneg"),("account_id","Cuenta","account"),("notes","Notas","text")]),
+}
+
+def import_entity_sheet(sheets,data,commit=False):
+    entity=data.get("entity"); spec=ENTITY_IMPORTS.get(entity)
+    if not spec: raise ValueError("Elegí un tipo de dato válido.")
+    table,kind,identity,fields=spec
+    sheet=next((s for s in sheets if s["name"]==data.get("sheet")),None)
+    if not sheet: raise ValueError("Elegí una hoja válida.")
+    mapping=data.get("mapping") or {}; header=detect_header(sheet)["header_row"]
+    try: mapping={key:int(value) for key,value in mapping.items() if value not in (None,"")}
+    except (ValueError,TypeError): raise ValueError("Revisá las columnas seleccionadas.")
+    for key,label,typ in fields:
+        if typ.endswith("!") and key not in mapping: raise ValueError(f"Asigná una columna para {label}.")
+    errors=[]; preview=[]; imported=0; duplicates=0; total=0
+    with connect() as db:
+        db.execute("SAVEPOINT entity_import")
+        for row in sheet["rows"][header+1:]:
+            cells=row["cells"]
+            if not any(str(c).strip() for c in cells): continue
+            total+=1; db.execute("SAVEPOINT entity_row")
+            try:
+                values={}
+                for key,label,typ in fields:
+                    index=mapping.get(key); raw=cells[index] if index is not None and 0<=index<len(cells) else ""
+                    text=str(raw if raw is not None else "").strip(); required_field=typ.endswith("!"); typ=typ.rstrip("!")
+                    if not text:
+                        if required_field: raise ValueError(f"Falta {label}.")
+                        if typ in ("nonneg","signed","integer"): values[key]=0
+                        elif typ=="bool": values[key]=1
+                        elif typ=="account": values[key]=None
+                        else: values[key]=""
+                        continue
+                    if typ in ("nonneg","positive","signed","integer"):
+                        try:
+                            if isinstance(raw,(float,int)) or re.fullmatch(r"[+-]?\d+(?:\.\d+)?",text): value=float(raw)
+                            elif text in ("0","0,00","0.00"): value=0
+                            else: value=excel_amount(text)*( -1 if text.startswith("-") or text.startswith("(") else 1)
+                        except (ValueError,TypeError,OverflowError): raise ValueError(f"{label} inválido.")
+                        if not math.isfinite(value) or (typ!="signed" and value<0) or (typ=="positive" and value<=0): raise ValueError(f"{label} inválido.")
+                        if typ=="integer" and value!=int(value): raise ValueError(f"{label} debe ser entero.")
+                        values[key]=int(value) if typ=="integer" else value
+                    elif typ=="date": values[key]=excel_date(raw)
+                    elif typ=="month":
+                        value=text[:7] if re.fullmatch(r"\d{4}-\d{2}(?:-\d{2})?",text) else excel_date(raw)[:7]
+                        validate_month(value); values[key]=value
+                    elif typ=="currency": values[key]=text.upper()
+                    elif typ=="bool":
+                        if normalize_text(text) not in ("1","0","si","no","true","false"): raise ValueError(f"{label} inválido.")
+                        values[key]=int(normalize_text(text) in ("1","si","true"))
+                    elif typ in ("account","investment","goal","source"):
+                        if typ=="source":
+                            values["source_type"]={"cuenta":"account","account":"account","inversion":"investment","investment":"investment"}.get(normalize_text(values.get("source_type","")))
+                            if not values["source_type"]: raise ValueError("El tipo de fuente debe ser Cuenta o Inversión.")
+                        ref_type=values["source_type"] if typ=="source" else typ
+                        ref_table={"account":"accounts","investment":"investments","goal":"goals"}[ref_type]
+                        matches=[r["id"] for r in db.execute(f"SELECT id,name FROM {ref_table}") if normalize_text(r["name"])==normalize_text(text)]
+                        if len(matches)!=1: raise ValueError(f"{label} no coincide con un único registro existente.")
+                        values[key]=matches[0]
+                    else: values[key]=text
+                if kind=="currencies": values["name"]=values["name"].upper()
+                if table=="budget_items": values["flow"]=budget_flow(values["flow"])
+                if kind: values["kind"]=kind
+                where=" AND ".join(f"{key} IS ?" for key in identity)
+                existing=db.execute(f"SELECT 1 FROM {table} WHERE {where}"+(" AND kind=?" if kind else "")+" LIMIT 1",tuple(values.get(k) for k in identity)+((kind,) if kind else ())).fetchone()
+                if existing: duplicates+=1
+                else:
+                    if not kind:
+                        if values.get("currency"): ensure_catalog(db,"currencies",values["currency"])
+                        if table=="accounts" and values.get("kind"): ensure_catalog(db,"account_types",values["kind"])
+                        if table=="investments" and values.get("kind"): ensure_catalog(db,"investment_types",values["kind"])
+                        if table=="budget_items": ensure_catalog(db,"categories",values["category"])
+                    cols=list(values); marks=",".join("?" for _ in cols)
+                    db.execute(f"INSERT INTO {table}({chr(44).join(cols)}) VALUES({marks})",tuple(values[c] for c in cols))
+                    if table=="investment_valuations":
+                        inv=db.execute("SELECT * FROM investments WHERE id=?",(values["investment_id"],)).fetchone()
+                        if values["date"]>str(inv["price_date"] or ""):
+                            if investment_uses_units(inv["kind"]):
+                                if not values["units"] or not values["price"]: raise ValueError("La valuación nueva requiere unidades y precio.")
+                                db.execute("UPDATE investments SET units=?,price=?,price_date=? WHERE id=?",(values["units"],values["price"],values["date"],inv["id"]))
+                            else:
+                                db.execute("UPDATE investments SET manual_value=?,price_date=? WHERE id=?",(values["value"],values["date"],inv["id"]))
+                    imported+=1
+                if len(preview)<20: preview.append({"row":row["number"],"values":{k:v for k,v in values.items() if not kind or k!="kind"},"duplicate":bool(existing)})
+                db.execute("RELEASE entity_row")
+            except (ValueError,TypeError,OverflowError,sqlite3.IntegrityError) as exc:
+                db.execute("ROLLBACK TO entity_row");db.execute("RELEASE entity_row")
+                errors.append({"row":row["number"],"errors":[str(exc)]})
+        if not commit: db.execute("ROLLBACK TO entity_import")
+        db.execute("RELEASE entity_import")
+    return {"total":total,"valid":imported,"imported":imported,"duplicates":duplicates,"errors":errors,"rows":preview}
 
 def export_workbook():
     with connect() as db:
@@ -1132,6 +1254,8 @@ def export_workbook():
             "Inversiones":[["ID","Instrumento","Tipo","Ticker","Broker","Moneda","Unidades","Precio","Fecha valuación","Valor manual","Capital","Días","Tasa anual","Fecha inicio","Vencimiento","Invertido"]]+[[i["id"],i["name"],i["kind"],i["ticker"],i["broker"],i["currency"],i["units"],i["price"],i["price_date"],i["manual_value"],i["principal"],i["term_days"],i["annual_rate"],i["start_date"],i["maturity_date"],i["invested"]] for i in rows(db,"SELECT * FROM investments ORDER BY id")],
             "Operaciones inversión":[["ID","Fecha","Instrumento","Operación","Unidades","Precio","Importe","Comisión","Cuenta","Notas"]]+[[o["id"],o["date"],o["instrument"],o["operation"],o["units"],o["price"],o["amount"],o["fee"],o["account"],o["notes"]] for o in rows(db,"SELECT o.*,i.name instrument,COALESCE(a.name,'') account FROM investment_ops o JOIN investments i ON i.id=o.investment_id LEFT JOIN accounts a ON a.id=o.account_id ORDER BY o.date,o.id")],
         }
+        sheets["Valuaciones inversión"]=[["ID","Instrumento","Fecha","Valor","Unidades","Precio","Nota"]]+[[v["id"],v["instrument"],v["date"],v["value"],v["units"],v["price"],v["note"]] for v in rows(db,"SELECT v.*,i.name instrument FROM investment_valuations v JOIN investments i ON i.id=v.investment_id ORDER BY v.date,v.id")]
+        sheets["Fuentes de objetivos"]=[["Objetivo","Tipo","Fuente"]]+[[s["goal"],"Cuenta" if s["source_type"]=="account" else "Inversión",s["source"]] for s in rows(db,"SELECT g.name goal,s.source_type,CASE WHEN s.source_type='account' THEN a.name ELSE i.name END source FROM goal_sources s JOIN goals g ON g.id=s.goal_id LEFT JOIN accounts a ON s.source_type='account' AND a.id=s.source_id LEFT JOIN investments i ON s.source_type='investment' AND i.id=s.source_id WHERE (s.source_type='account' AND a.id IS NOT NULL) OR (s.source_type='investment' AND i.id IS NOT NULL) ORDER BY g.name")]
         for kind,title in (("currencies","Monedas"),("categories","Categorías"),("references","Referencias"),("account_types","Tipos de cuenta"),("investment_types","Tipos de inversión")):
             sheets[title]=[["ID","Nombre"]]+[[x["id"],x["name"]] for x in rows(db,"SELECT id,name FROM catalog_items WHERE kind=? ORDER BY name",(kind,))]
     return make_xlsx(sheets)
